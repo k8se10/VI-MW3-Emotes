@@ -1,23 +1,35 @@
 # GTA VI, with the extra emotes and the Miku Miku Beam
 
-What this fork adds on top of [CheesyPoofs346's release](https://github.com/CheesyPoofs346/VI-Emotes/releases): over 1,100 extra
-emotes with their props, the true loops, music from the dancers, and a Miku Miku Beam that fires. This is the version in the
-videos.
+[VI Emotes](https://github.com/skicarver522/VI-Emotes) **v2.0** (157 emotes, group emotes, Conga Line) together with
+[CheesyPoofs346's](https://github.com/CheesyPoofs346/VI-Emotes/releases) 1,100 extra emotes and their props, plus this fork's
+changes: true loops, music from the dancers, and a Miku Miku Beam that fires. This is the version in the videos.
 
-**Based on VI Emotes v1.2.1**, as CheesyPoofs346's release is; v2.0's group emotes and Conga Line are in the main version, not here yet.
+**Status:** the v2.0 merge passes its tests offline (133 clips, standard and extra); **not yet run in game**. The earlier
+v1.2.1-based version is confirmed in game (GTA VI 1.0.2.1 on VODKA 0.8.1 with VISE 0.9.0).
 
-**Status:** works in game (GTA VI 1.0.2.1 on VODKA 0.8.1 with VISE 0.9.0).
+**Duplicates:** an emote in both packs is always the base pack's (skicarver522's) version, in the list and in its files.
 
 ## Install
 
-1. Install [VISE](https://github.com/letilav0/VISE) 0.9.0 or newer and CheesyPoofs346's full release, with its props, as its page
-   says. The emotes themselves come from there and are not in this repository.
-2. Copy `scripts/vi_emotes.luau` and `scripts/vi_emotes_miku.luau` from here into the game's `scripts` folder, replacing the first.
-3. Build [`poseplug/`](poseplug) and [`../mikufx/`](../mikufx) (run each `build.bat` from a 64-bit Visual Studio command prompt) and
-   copy both `.asi` files, and `mikufx/vi-miku-fx.ini`, into `plugins`, replacing the pose plugin.
-4. Turn DLSS on in VODKA (DLAA counts). Without it the beam is drawn on top of the game instead of in it.
+The order matters: the extras pack holds older copies of some of the base pack's files.
 
-Keep copies of the two files you replace: putting them back undoes everything.
+1. Install [VISE](https://github.com/letilav0/VISE) 0.9.0 or newer.
+2. Extract CheesyPoofs346's full release and its props pack.
+3. Extract VI Emotes **v2.0** over it, replacing files. This puts the base pack's versions back where both have one.
+4. Copy this folder's `scripts` over the game's `scripts`, replacing files.
+5. Build [`poseplug/`](poseplug) and [`../mikufx/`](../mikufx) (each `build.bat`, from a 64-bit Visual Studio command prompt) and
+   copy both `.asi` files, and `mikufx/vi-miku-fx.ini`, into `plugins`, replacing the pose plugin.
+6. Turn DLSS on in VODKA (DLAA counts). Without it the beam is drawn on top of the game instead of in it.
+
+The emotes, music and props come from their authors' releases; none are in this repository.
+
+## What the merge does
+
+- The extras' clip files mark their settings differently from the base pack's. They are translated when they load, so both
+  kinds mean the same.
+- The extras keep their own finger fix, which was tested in game on GTA's hand; the base pack's new one applies to its clips.
+- Props: the extras' seat heights still apply; feet are not pinned to the floor while seated.
+- The settings menu lists all 1,277 emotes 20 at a time, as the base pack's 40-a-page lists cannot hold them all.
 
 ## Miku Miku Beam
 
@@ -28,7 +40,7 @@ Keep copies of the two files you replace: putting them back undoes everything.
 - People, cars and walls hide it, and the game's own exposure and glow act on it.
 - The numbers are at the top of `vi_emotes_miku.luau`; the look is in `plugins/vi-miku-fx.ini`.
 
-Known gaps: people it hits are pushed but do not go limp yet, as the game refuses the request. Without `vi-miku-fx` a simpler
+Known gaps: props on the v2.0 merge are untested (their test needs a skeleton file that is not published). People it hits are pushed but do not go limp yet, as the game refuses the request. Without `vi-miku-fx` a simpler
 version is drawn, which needs pictures that are not here.
 
 ## What is whose

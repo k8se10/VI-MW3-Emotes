@@ -32,7 +32,7 @@ int main(int argc,char** argv)
             const float t=static_cast<float>(frame)/clip.fps;
             std::vector<Q> q,plain_q;std::vector<V3> p,plain_p;
             target.evaluate(clip,skeleton,t,plain_q,plain_p);
-            target.evaluate(clip,skeleton,t,q,p,nullptr,nullptr,nullptr,floor);
+            target.evaluate(clip,skeleton,t,q,p,nullptr,nullptr,nullptr,nullptr,floor);
             if(q.size()!=plain_q.size())return 7;
             for(size_t i=0;i<q.size();++i)if(std::memcmp(&q[i],&plain_q[i],sizeof(Q)))return 8;
             auto local_q=skeleton.bind_rot;auto local_p=skeleton.bind_pos;

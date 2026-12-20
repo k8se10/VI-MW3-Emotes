@@ -68,7 +68,7 @@ MW3 has no emotes, no third-person player and no way to play custom animations. 
 | NPCs put their weapons out of sight while they dance | ✅ |
 | The wheel keeps its buttons to itself. v2.0 does this too; ours also waits for A, the sticks and the mouse buttons to be let go | ✅ |
 | Imported emotes loop where the dance really loops, instead of snapping back to the start | ✅ |
-| All of it together with the 1,100 extra emotes and their props ([`gta-extras/`](gta-extras/README.md)). Based on v1.2.1 until CheesyPoofs346 moves to v2.0 | ✅ |
+| All of it together with the 1,100 extra emotes and their props, on v2.0 ([`gta-extras/`](gta-extras/README.md)) | 🚧 Merged and tested offline, not yet in game |
 | Miku Miku Beam with damage, knockback and the full stage show | ✅ [With the extra emotes](gta-extras/README.md), drawn [into the game itself](mikufx/README.md), behind people and walls |
 
 The first five are also offered to upstream in
