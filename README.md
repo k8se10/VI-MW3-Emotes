@@ -1,173 +1,121 @@
-# VI-MW3-Emotes
+<div align="center">
 
-Fortnite-style emotes for two games, kept in one place:
+# 🕺 VI-MW3-Emotes
 
-| Game | Where | State |
-|---|---|---|
-| **Grand Theft Auto VI** | the rest of this page | [VI Emotes](https://github.com/skicarver522/VI-Emotes) v1.2.1 plus the changes below |
-| **Call of Duty: Modern Warfare 3 (2011)** | [`mw3/`](mw3/README.md) | a plugin for [NCP](https://github.com/k8se10/MW32011NCP), Campaign, Spec Ops and Survival only |
+### Fortnite-style emotes for GTA VI and Call of Duty: Modern Warfare 3 (2011)
 
-This is a maintained fork of [skicarver522/VI-Emotes](https://github.com/skicarver522/VI-Emotes), who made the GTA VI
-version. The optional extra emotes come from [CheesyPoofs346/VI-Emotes](https://github.com/CheesyPoofs346/VI-Emotes).
+**An emote wheel with over a hundred dances, music you can walk around, and a party mode that gets everyone nearby
+dancing. One maintained fork, two games.**
 
-**Changed from upstream, in the GTA VI version:**
+[![Last commit](https://img.shields.io/github/last-commit/k8se10/VI-MW3-Emotes)](https://github.com/k8se10/VI-MW3-Emotes/commits/main)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Support on Ko-fi](https://img.shields.io/badge/support-ko--fi-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/officialk8)
 
-- Party music comes from the dancers, with direction, and NPCs can put their weapons away while they dance.
-- The emote wheel no longer lets its buttons through to the game.
-- Imported emotes loop at their true point, dance and song.
+**[🪖 Modern Warfare 3](mw3/README.md)** ·
+**[🌴 GTA VI](GTA-VI.md)** ·
+**[✨ What this fork adds](#what-this-fork-adds)** ·
+**[🚀 Install](#install)** ·
+**[🩹 Known gaps](#known-gaps)** ·
+**[🎮 NCP](https://github.com/k8se10/MW32011NCP)**
 
-**No emotes are in this repository.** Clips, music, icons and props are downloaded from their authors' own releases.
-
-**Licence:** MIT ([`LICENSE`](LICENSE)) for both versions, including the NCP plugin headers in `mw3/ncp/`. NCP itself has
-its own licence, which does not apply to this repository.
-
-There is no release here yet. The GTA VI install steps below still use upstream's downloads, without the changes above.
+</div>
 
 ---
 
-# VI Emotes (GTA VI)
+> [!IMPORTANT]
+> **No release here yet.** Everything below marked ✅ is in this repository and can be built from source today. The first
+> packaged release comes after the known gaps in the extra emotes' songs are closed.
 
-Fortnite-style emote wheel and custom skeletal pose engine for **GTA VI (build 1.0.2.1)** running on **VODKA 0.7.6+** or **larp-more-better 0.6.1+** with **[VISE 0.6.2+](https://github.com/letilav0/VISE)**.
+## 🎯 Two games, one wheel
 
-> Documentazione in italiano disponibile in [`scripts/vi_emotes/LEGGIMI.txt`](scripts/vi_emotes/LEGGIMI.txt).
+| | 🪖 **Modern Warfare 3 (2011)** | 🌴 **GTA VI** |
+|---|---|---|
+| **What it is** | A plugin for [NCP](https://github.com/k8se10/MW32011NCP), written for this project | Upstream's VI Emotes v1.2.1 with our changes |
+| **Where it works** | Campaign, Spec Ops and Survival, with co-op | Story mode, build 1.0.2.1 |
+| **Emotes** | 129, plus over 1,100 optional extras | 129 |
+| **Guide** | [`mw3/README.md`](mw3/README.md) | [`GTA-VI.md`](GTA-VI.md) |
 
-## Features
+<a id="what-this-fork-adds"></a>
 
-- **129 Emotes (17 Wheel Pages)** retargeted onto GTA VI's live ped skeleton via a native C++20 pose engine (`vi-emotes-pose.asi`), including **14 new Fortnite emotes** on the first pages: **Office Chariot** *(Experimental Prop Emote)*, **BIRDBRAIN**, **Miku Miku ni Shite Ageru**, **Peko Rap** *(traversal)*, **PINKY UP**, **IShowFlip**, **REDRED**, **SHE DID IT AGAIN**, **She Bugging (Whatchu Gonna Do)**, **Music Box Mannequin** *(traversal)*, **Cry For Me**, **6 Foot 7 Foot**, **It's Me**, and **Jump**.
-- **Experimental Prop Emote Engine (`EXP` badge)**: spawns, ground-aligns, and live-tracks GTA VI world props directly onto the ped's real-time skeleton (`SKEL_L_Thigh` / `SKEL_R_Thigh`) with zero timer drift — debuting with **Office Chariot** *(marked `EXP` / `EXPERIMENTAL PROP` on the wheel)*.
-- **Zero-Stutter Emote Switching & Seamless Blends**: asynchronous background WAV loader in XAudio2, 64-clip RAM cache, background wheel icon pre-warming, and eliminated crossed-arms GTA idle pose flashes between emote switches.
-- **Improved Arm, Shoulder & Cloth Stability**: eliminated progressive shoulder/forearm twist drift across loops and emote switches while keeping shirt sleeves and simulated cloth clean. Since **v1.2.1** forearms and clavicles keep the roll the clips were authored with (v1.1.1 look), GTA VI's standing idle stances (crossed arms, hands on hips) are blocked during emotes, and arm tuning is exposed in `plugins/vi-emotes-pose.ini`.
-- **Rotation Lock (`Lock rotation during emotes` — ON by default)**: the character keeps facing the same way while you turn the camera during an emote (walking emotes still turn while they walk).
-- **True Pause Menu Sync (Audio + Animation)**: built-in XAudio2 gapless intro+loop music engine with an OS-level GTA VI pause-state watcher — opening the Pause Menu freezes both the song and every dancing skeleton on the exact frame/sample and resumes in lockstep when unpaused.
-- **Walking / Traversal Emotes** (`W` or Left Stick): seamless phase-matched transitions between standing and moving clips with steady, slope-safe locomotion speed.
-- **Simulated Cloth & Expressions Sync**: hooks GTA VI's `cloth_job` (`0x048B0590`), `crExpressions` (`0x0435EC20`), `eval_pose` (`0x04DA5740`), and LOD `fast_pose_job` (`0x048AB040`) so clothing physics and muscle/roll helpers follow every emote cleanly.
-- **Party Mode / NPC Sync (up to 500 NPCs)**:
-  - Queries GTA VI's spatial ped grid (`0x04F8D270`) and `CPed` entity pool (`g_EntityPools`) with continuous 1.0 s budget-safe area rescans.
-  - Interrupts active NPC scenarios/sitting/lying down, freezes synced NPCs in place, and locks AI state transitions while immediately releasing/unfreezing any NPC hit by a vehicle, damaged, ragdolled, or killed.
-  - **Persistent Sync**: synced NPCs keep dancing even after you exit your own emote (e.g., jumping or moving) until you manually unlock them (`Y` / Triangle or Reset).
-  - **Self-Healing Sync (v1.2.1)**: NPCs that change LOD (crowd <-> near), lose or rebuild their skeleton, or are briefly unresolvable while you move are re-armed automatically and rejoin in time with everyone, instead of freezing or dropping out of the party.
-  - **Music From the Dancers**: party music comes from everyone who is dancing near the camera, not from the spot where the emote started. It is heard from the left or right, fades with distance, stays with the NPCs after you leave, and goes on silently in time while nobody is near.
-  - **Walls Muffle Party Music** *(optional, OFF by default)*: quieter and duller when a wall is between you and the dancers.
-  - **Hide NPC Weapons** *(ON by default)*: synced NPCs put their weapon out of sight until they stop dancing.
-- **Reset / Unstuck Button**: instant recovery (`R` on keyboard, `Square` / `X` on controller inside the wheel, or VISE menu) stops all audio, clears any stuck state, and releases all synced NPCs.
-- **Seamless Cyclic Loops & Post-Pose IK Guard**: C1-smooth multiplicative loop-seam closure plus Arm & Head/Look-At IK suppression so camera movement never twists arms or head.
-- **Full Keyboard + Mouse & Controller Support**: Fortnite-style mouse-wheel page switching, live in-game rebinding for both KB/Mouse and controller from the VISE menu, clean VISE/Kerosene input suppression while the wheel is open (`L1`/`R1` page cycling no longer conflicts with other menus), automatic vehicle-safe wheel toggle (off in vehicles by default so it never interferes with the car radio), optional **`Quick-tap emote`** mode (off by default — hold-only wheel prevents accidental emotes in menus/phone), plus native PlayStation (DualSense / DualShock) and Xbox controller bindings.
-- **Clean HUD & VISE Menu Integration** (`Insert > Extensions & Custom Menus > VI Emotes`): wheel slow-motion and bottom status/sync popups are off by default and toggleable in the menu.
+## ✨ What this fork adds
 
-## Installation
+[VI Emotes](https://github.com/skicarver522/VI-Emotes) by skicarver522 gave GTA VI its emote wheel, its clip format and
+its party mode. This is what has been built on top of it here.
 
-### Step 1: Install VISE 0.6.2+ (Required)
+### 🪖 The whole Modern Warfare 3 version
 
-> **Important:** `vi-emotes-pose.asi` requires **VISE 0.6.2+** (ABI 1.7). Older VISE builds (ABI 1.6) will reject the pose plugin with `abi_mismatch` and fall back to basic GTA dances without custom animations.
+MW3 has no emotes, no third-person player and no way to play custom animations. The plugin brings all of it:
 
-1. Close the game and download the latest **`VISE-Runner-Bundle-*-windows-x64.zip`** from **[letilav0/VISE Releases](https://github.com/letilav0/VISE/releases/latest)**.
-2. Extract the VISE zip to a temporary folder (do **not** extract it directly on top of your runner yet).
-3. Double-click **`Install-VISE.cmd`** and select your runner folder (**VODKA** or **larp / larp-more-better**):
-   - The installer automatically places VISE in the right directory (the **VODKA root folder**, or **`bin/`** inside **larp / larp-more-better**).
-   - If you also use **Kerosene**, pick the **Kerosene + VISE** option inside `Install-VISE.cmd` so both run cleanly through VISE's `ViceHook.dll` bridge (`Insert` = VISE Menu, `F4` = Kerosene).
-   - Keep VISE's `xinput1_4.dll` in place (do not overwrite it with another loader).
+- 🧍 **You can see yourself.** It draws your own body in third person and poses it, then hands the view back when you stop.
+- 🦴 **GTA clips on a 2011 skeleton.** Every clip is fitted to the game's own characters as it plays, with neck bends
+  shared between joints so heads stay on.
+- 🎉 **Party mode on MW3's soldiers.** Friends and enemies nearby stop fighting, put their guns away and dance in time.
+- 🔊 **Music with a place in the world.** It comes from whoever is dancing, with direction, walls that muffle it and rooms
+  that echo.
+- 🤝 **Co-op.** If your partner has the plugin too, you see and hear each other's emotes and share the party.
+- 🎸 **Props turned into MW3 models while you play.** The extra pack's guitars, karts and thrones are converted on your PC
+  and lit like the rest of the level. Nothing converted is shipped.
+- 💙 **A Miku Miku Beam that fires.** A 1-2-3 countdown on the beat, a real beam you aim with the left stick, and a full
+  stage show around it: stars, spotlights, equalizers and rings on the floor. It hits enemies, vehicles and barrels like
+  a machine gun.
 
-### Step 2: Install VI Emotes
+### 🌴 Changes to the GTA VI version
 
-1. Download from the [Releases](https://github.com/skicarver522/VI-Emotes/releases) page:
-   - **Fresh install:** **`VI-Emotes-v1.2.1.zip`** (full package with all 129 emotes, audio, icons, and plugin).
-   - **Already on v1.2:** **`VI-Emotes-v1.2.1-hotfix.zip`** (lightweight hotfix with the updated `vi-emotes-pose.asi`, `vi-emotes-pose.ini`, and `scripts/vi_emotes.luau` — just extract & overwrite).
-   - **Still on v1.1 / v1.1.1:** install the full **`VI-Emotes-v1.2.1.zip`**.
-2. Extract the archive directly into your **VISE root folder** (VODKA root, or `bin/` on `larp-more-better`) so the files land in:
-   ```
-   plugins/vi-emotes-pose.asi
-   plugins/vi-emotes-pose.ini
-   scripts/vi_emotes.luau
-   scripts/lib/vi_emotes_rdr.luau
-   scripts/lib/vi_emotes_list.luau
-   scripts/vi_emotes/LEGGIMI.txt
-   scripts/vi_emotes/poses/*.vian
-   scripts/vi_emotes/rdr/...
-   scripts/vi_emotes/ui/...
-   ```
-3. Launch the game. Look for `vi-emotes-pose: ready (..., xaudio2 music ready, pause watcher ready)` and `[VI Emotes] body animations: vi-emotes-pose 1.0.23` in `vise.log`.
-
-## Controls
-
-### Keyboard & Mouse
-| Input | Action |
+| Change | State |
 |---|---|
-| **Hold `B`** | Open emote wheel (release to play selected emote) |
-| **Tap `B`** *(optional)* | Stop player emote / replay last emote *(enable `Quick-tap emote` in VISE menu; OFF by default)* |
-| **`1`–`8`** / **Mouse** | Select wheel slot (`0` clears selection) |
-| **Mouse Wheel** / **`, .`** / **`PgUp` `PgDn`** | Previous / next wheel page |
-| **`Y`** | Toggle Party Mode (NPC sync ON/OFF & unlock synced NPCs) |
-| **`R`** *(while wheel is open)* | **Reset / Unstuck** (stop emote, music & unlock all NPCs) |
-| **`W`** | Walk during traversal emotes (marked `W` on the wheel) |
-| **`A` `S` `D` `Space`** | Exit player emote (synced NPCs keep dancing until unlocked) |
+| Party music comes from the dancers, from the left or right, and fades with distance | ✅ |
+| Walls can muffle the party's music (optional) | ✅ |
+| NPCs put their weapons out of sight while they dance | ✅ |
+| The wheel keeps its buttons to itself: no walking, crouching or firing by accident as you choose or close it | ✅ |
+| Imported emotes loop where the dance really loops, instead of snapping back to the start | ✅ |
+| Miku Miku Beam with damage, knockback and the full stage show | 🚧 Being tested, not in the repository yet |
 
-### Controller (PlayStation / Xbox)
-| Input | Action |
+The first five are also offered to upstream in
+[pull request #17](https://github.com/skicarver522/VI-Emotes/pull/17).
+
+<a id="install"></a>
+
+## 🚀 Install
+
+**Modern Warfare 3**
+
+1. Install [NCP](https://github.com/k8se10/MW32011NCP#install). The plugin needs a build with Plugin API 2, which is on
+   NCP's `main` and comes with its next release.
+2. Run `mw3/build.bat` from a 64-bit Visual Studio command prompt and copy `vi_emotes.dll` to `<game>\plugins\`.
+3. Set `[Plugins] Enabled=1` in `mw3ncp_config.ini`.
+4. Hold **B** (or **Back/View**) in a level and accept the emote download.
+
+Controls, settings and the extra emotes are in the [MW3 guide](mw3/README.md).
+
+**GTA VI**
+
+Follow the [GTA VI guide](GTA-VI.md) for VISE and the emotes, then put this repository's `scripts` folder over it and build
+the pose plugin with `poseplug\build\p.cmd`.
+
+<a id="known-gaps"></a>
+
+## 🩹 Known gaps
+
+| Gap | Where |
 |---|---|
-| **Hold `D-Pad Left`** | Open emote wheel (release to play) |
-| **Tap `D-Pad Left`** *(optional)* | Stop player emote / replay last emote *(enable `Quick-tap emote` in VISE menu; OFF by default)* |
-| **Right Stick** | Aim wheel slot |
-| **`L1` / `R1`** (`LB` / `RB`) | Previous / next wheel page |
-| **`Circle`** (`B`) | Cancel wheel |
-| **`Triangle`** (`Y`) | Toggle Party Mode / unlock NPCs while wheel is open |
-| **`Square`** (`X`) | **Reset / Unstuck** while wheel is open |
-| **Left Stick** | Walk (traversal emotes) or exit player emote |
+| Some extra emotes' songs skip when the dance comes round again, and a few loop at the wrong point | Both |
+| About 2% of the extra emotes have twisted arms in their source clips | Both |
+| Glows and particles from Fortnite are missing from nearly every emote; they were never in the packs | Both |
+| Props show on your own character only | MW3 |
+| No emotes in Multiplayer, on purpose | MW3 |
 
-Custom bindings can be changed directly in-game via **`Insert` -> `Extensions & Custom Menus` -> `VI Emotes` -> `Wheel key (KB/Mouse)` / `Wheel button (Pad)`** (`ESC` cancels, `Backspace` resets to default), or edited in `scripts/.data/vi_emotes.json` (`wheel_key`, `sync_key`, `pad_button`). The **`Wheel in vehicles`** toggle (off by default) and **`Lock rotation during emotes`** (on by default) are also in the same menu.
+Found something else? [Open an issue](https://github.com/k8se10/VI-MW3-Emotes/issues) and say which game it is.
 
-## Arm Tuning (`plugins/vi-emotes-pose.ini`)
+## 📦 No emotes in this repository
 
-`vi-emotes-pose.ini` is re-read every time you start an emote (edit, save, play an emote again — no restart needed):
+Dances, music, icons and props belong to other people, so none of them are here. They are downloaded from their authors'
+own releases, and checked before they are used. Emote music can be copyrighted: keep that in mind if you stream.
 
-- `elbow_hinge=0` — `1` restores v1.2's forced elbow hinge with GTA VI's bind forearm twist.
-- `clavicle_clamp=0` — `1` restores v1.2's clavicle soft-clamp (~32° from bind).
-- `helper_reset=1` — arm/shoulder helper bones: `0` always live (v1.1.1), `1` guard (default), `2` pinned to bind every frame (v1.2, flat shoulders).
-- `helper_max_deg=75` / `helper_max_mm=80` — guard limits for `helper_reset=1`.
+## 🙏 Credits
 
-## Performance / Lowering Dancing NPCs (Party Mode)
+- **[skicarver522](https://github.com/skicarver522/VI-Emotes)**: VI Emotes, the GTA VI version this is a fork of.
+- **[CheesyPoofs346](https://github.com/CheesyPoofs346/VI-Emotes)**: over 1,100 extra emotes and their props.
+- **[letilav0/VISE](https://github.com/letilav0/VISE)**: the script extender the GTA VI version runs on.
 
-By default, Party Mode (`Y`) recruits up to **500 NPCs** within **500 m**. If you experience FPS drops in crowded areas, you can lower both limits at any time:
-
-- **In-game via VISE Menu**: press **`Insert`** -> **`Extensions & Custom Menus`** -> **`VI Emotes`**, then adjust:
-  - **`Max NPCs`** (cycles `50`–`500` in steps of `+50`; wraps back to `50` after `500`)
-  - **`NPC sync radius`** (cycles `50`–`500 m` in steps of `+50`)
-- **Custom exact values via config file**: close the game and edit `scripts/.data/vi_emotes.json`, setting e.g. `"sync_max": 25` (range `1`–`500`) and `"sync_radius": 30` (range `10`–`500`).
-
-## Building from Source
-
-Requires **Visual Studio 2022 Build Tools** (MSVC x64) on Windows.
-
-```cmd
-cd poseplug\build
-call p.cmd
-call t.cmd
-```
-
-- `p.cmd` builds `vi-emotes-pose.asi` (`/std:c++20 /O2 /W4 /WX`, static CRT).
-- `t.cmd` builds the offline math/retargeting test harnesses (`test_core.exe` and `test_v3.exe`).
-
-Run offline tests (requires a `.vian` clip):
-```cmd
-poseplug\build\test_v3.exe path\to\clip.vian
-```
-
-## Repository Layout
-
-- `scripts/vi_emotes.luau` — Wheel UI/HUD, keyboard/mouse/controller input, traversal locomotion, audio bridge, Party Mode NPC sync, Reset/Unstuck, and VISE menu integration.
-- `scripts/lib/vi_emotes_rdr.luau` — 129-emote catalog metadata.
-- `poseplug/src/plugin.cpp` — Native VISE plugin (pose/fast-pose/expr/cloth hooks, spatial ped grid + pool scanner, mouse wheel hook, XAudio2 gapless music player, OS-level GTA VI pause-state watcher, per-slot frame dedup).
-- `poseplug/vi-emotes-pose.ini` — Default arm tuning file shipped as `plugins/vi-emotes-pose.ini`.
-- `poseplug/src/pose_core.hpp` — Pure C++20 `.vian` loader, C1 cyclic loop closure, RAGE skeleton retargeter, live root & missing-track FK compensation, and foot grounding.
-- `poseplug/test/` — Offline mathematical verification suite.
-- `converter/` — Python tools (`rdr_to_vian.py`, `rdr_ycd.py`, `rdr_skel.py`) for converting RDR2 `.ycd` emote clips into `.vian`.
-- `third_party/vise/` — VISE C/C++ plugin SDK headers (MIT licensed).
-
-## Requirements & Compatibility
-
-- **GTA VI Xbox Series X build `1.0.2.1`** running on **VODKA 0.7.6+** or **larp-more-better 0.6.1+** (including combined **VISE 0.6.2+ & Kerosene 0.13.0-alpha** setups)
-- **VISE 0.6.2+** (all native RVAs are signature-verified at startup before hooking; updating to VISE 0.6.2+ also resolves the earlier DX12 overlay conflict with VODKA's `MFGUnlocker` / `XeMFG`)
-
-## Credits
-
-- Built on **[VISE](https://github.com/letilav0/VISE)** by `letilav0` (MIT License).
-- Based on the Red Dead Redemption 2 **[Emote Wheel and HUD](https://www.nexusmods.com/reddeadredemption2/mods/11628?tab=files&file_id=34928)** mod on Nexus Mods (emote catalog, assets, and animation conversion base).
+Licensed under [MIT](LICENSE), both versions. NCP has its own licence, which does not apply here. Not connected to or
+endorsed by Epic Games, Rockstar Games or Activision.
