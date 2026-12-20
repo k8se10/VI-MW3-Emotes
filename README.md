@@ -30,9 +30,9 @@ dancing. One maintained fork, two games.**
 
 | | 🪖 **Modern Warfare 3 (2011)** | 🌴 **GTA VI** |
 |---|---|---|
-| **What it is** | A plugin for [NCP](https://github.com/k8se10/MW32011NCP), written for this project | Upstream's VI Emotes v1.2.1 with our changes |
+| **What it is** | A plugin for [NCP](https://github.com/k8se10/MW32011NCP), written for this project | Upstream's VI Emotes v2.0 with our changes |
 | **Where it works** | Campaign, Spec Ops and Survival, with co-op | Story mode, build 1.0.2.1 |
-| **Emotes** | 129, plus over 1,100 optional extras | 129, plus over 1,100 optional extras |
+| **Emotes** | 129, plus over 1,100 optional extras | 157, with group emotes; or 129 plus over 1,100 extras |
 | **Guide** | [`mw3/README.md`](mw3/README.md) | [`GTA-VI.md`](GTA-VI.md) |
 
 <a id="what-this-fork-adds"></a>
@@ -66,9 +66,9 @@ MW3 has no emotes, no third-person player and no way to play custom animations. 
 | Party music comes from the dancers, from the left or right, and fades with distance | ✅ |
 | Walls can muffle the party's music (optional) | ✅ |
 | NPCs put their weapons out of sight while they dance | ✅ |
-| The wheel keeps its buttons to itself: no walking, crouching or firing by accident as you choose or close it | ✅ |
+| The wheel keeps its buttons to itself. v2.0 does this too; ours also waits for A, the sticks and the mouse buttons to be let go | ✅ |
 | Imported emotes loop where the dance really loops, instead of snapping back to the start | ✅ |
-| All of it together with the 1,100 extra emotes and their props ([`gta-extras/`](gta-extras/README.md)) | ✅ |
+| All of it together with the 1,100 extra emotes and their props ([`gta-extras/`](gta-extras/README.md)). Based on v1.2.1 until CheesyPoofs346 moves to v2.0 | ✅ |
 | Miku Miku Beam with damage, knockback and the full stage show | ✅ [With the extra emotes](gta-extras/README.md), drawn [into the game itself](mikufx/README.md), behind people and walls |
 
 The first five are also offered to upstream in

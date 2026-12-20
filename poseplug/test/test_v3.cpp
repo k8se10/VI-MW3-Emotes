@@ -92,7 +92,7 @@ static Q bone_world_rot(const FakeBone& fb, int convention)
     return r;
 }
 
-static int run(const Clip& clip, int convention)
+static int run(const Clip& clip, int convention, bool game_palm = false)
 {
     const std::vector<FakeBone> fb = make_bones();
     const int n = static_cast<int>(fb.size());
@@ -121,6 +121,8 @@ static int run(const Clip& clip, int convention)
                 s.entry_bone[e] = i;
 
     Retarget r;
+    r.use_foot_ik = false; // direction checks vs the clip; the foot IK bends legs on purpose
+    r.keep_game_palm = game_palm;
     if (!r.prepare(clip, s)) {
         std::printf("FAIL prepare: %s\n", r.note.c_str());
         return 1;
@@ -173,12 +175,30 @@ static int run(const Clip& clip, int convention)
                         on_chain = true;
                 if (!on_chain)
                     continue;
+                if (game_palm && (r.finger_mode[e] || r.finger_mode[static_cast<size_t>(ce)]))
+                    continue;
                 const float da = angle_deg(gp[c] - gp[b], rotate(want, V3{1, 0, 0}));
                 worst_dir = std::fmax(worst_dir, da);
                 if (da > 1.0f) {
                     if (++bad < 8)
                         std::printf("  t=%.2f %s -> %s direction off by %.2f deg\n", t, fb[b].name.c_str(), fb[c].name.c_str(), da);
                 }
+            }
+            if (convention == 0 && game_palm) {
+                const uint8_t fm = r.finger_mode[e];
+                const int pe = clip.entries[e].parent_entry;
+                float ra = 0.0f;
+                if (fm == 1)
+                    ra = qangle_deg(lq[b], s.bind_rot[b]);                       // game metacarpal kept
+                else if (fm == 2)
+                    ra = qangle_deg(qnorm(mul(conj(gq[s.parent[b]]), gq[b])),  // clip local on the game parent
+                                    qnorm(mul(conj(w[pe]), w[e])));
+                else
+                    ra = qangle_deg(gq[b], want);                                // everything else: exact clip world
+                worst_rot = std::fmax(worst_rot, ra);
+                if (ra > 1.0f && ++bad < 8)
+                    std::printf("  t=%.2f %s (finger mode %d) off by %.2f deg\n", t, fb[b].name.c_str(), fm, ra);
+                continue;
             }
             if (convention == 0) {
                 const float ra = qangle_deg(gq[b], want);
@@ -193,11 +213,18 @@ static int run(const Clip& clip, int convention)
 
     // Grounding & live-facing check: configure SKEL_ROOT as the single position target with a shifted
     // AND 180-deg-rotated live idle pose (like RAGE bind -Y vs live gameplay +Y).
+    if (game_palm) {
+        std::printf("  game palm: %d finger bones on the game hand\n", r.finger_fixed);
+        if (r.finger_fixed < 20)
+            ++bad;
+        return bad ? 1 : 0;
+    }
     if (convention == 0 && r.root_bone >= 0) {
         std::vector<Q> live_rot = s.bind_rot;
         std::vector<V3> live_pos = s.bind_pos;
         live_rot[r.root_bone] = qnorm(mul(qz(180), live_rot[r.root_bone]));
         live_pos[r.root_bone].z -= 0.08f; // simulate standing idle 8 cm lower than bind pose
+        r.use_foot_ik = true; // the feet as they end up in game (foot IK on)
         r.configure_grounding(clip, s, {r.root_bone}, live_rot, live_pos);
         float min_clear = 1e9f;
         for (uint32_t f = 0; f < clip.frames; ++f) {
@@ -233,6 +260,7 @@ static int run(const Clip& clip, int convention)
         if (!g_ok)
             ++bad;
 
+        r.use_foot_ik = false; // rotation checks below compare with the clip itself
         // Regression test: tilted live SKEL_ROOT (40 deg) + missing parent track (Spine_Root / Clavicle)
         // must still land writable children at the exact upright world orientation.
         {
@@ -277,12 +305,84 @@ static int run(const Clip& clip, int convention)
             std::vector<V3> float_lpos = live_pos;
             float_lpos[0].z += 0.33f;
             Retarget rf;
+            rf.keep_game_palm = false;
             rf.prepare(clip, s);
             rf.configure_grounding(clip, s, {0}, live_rot, float_lpos, true);
             const bool npc_ok = max_child_err < 0.25f && !rf.used_live_idle && std::fabs(rf.ground_bias) < 0.16f;
             std::printf("  npc tilt+missing-track+float guard: child err %.3f deg, float_live=%d, float_bias=%+.3fm: %s\n",
                         max_child_err, rf.used_live_idle ? 1 : 0, rf.ground_bias, npc_ok ? "PASS" : "FAIL");
             if (!npc_ok)
+                ++bad;
+        }
+
+        // 2-bone analytic arm IK test (group emote height-aware hand contact):
+        // Verify exact 3D wrist displacement, zero bone stretching (L1/L2 invariant), and preserved Hand orientation.
+        {
+            std::vector<Q> rot0, rot1;
+            std::vector<V3> pos0, pos1;
+            r.evaluate(clip, s, 0.5f, rot0, pos0);
+            HandIKTarget ik[2]{};
+            ik[1].delta_body = {-0.04f, 0.02f, -0.08f}; // R arm: 4 cm inward, 2 cm fwd, 8 cm down
+            ik[1].weight = 1.0f;
+            r.evaluate(clip, s, 0.5f, rot1, pos1, nullptr, nullptr, nullptr, ik);
+            auto fk = [&](const std::vector<Q>& r_in, const std::vector<V3>& p_in, std::vector<Q>& gq, std::vector<V3>& gp) {
+                std::vector<Q> lq = live_rot;
+                std::vector<V3> lp = live_pos;
+                for (size_t i = 0; i < r.write.size(); ++i)
+                    lq[r.write[i]] = r_in[i];
+                for (size_t k = 0; k < r.pos_bones.size() && k < p_in.size(); ++k)
+                    lp[r.pos_bones[k]] = p_in[k];
+                gq.resize(n);
+                gp.resize(n);
+                for (int i = 0; i < n; ++i) {
+                    const int p = s.parent[i];
+                    gq[i] = p < 0 ? lq[i] : qnorm(mul(gq[p], lq[i]));
+                    gp[i] = p < 0 ? lp[i] : gp[p] + rotate(gq[p], lp[i]);
+                }
+            };
+            std::vector<Q> gq0, gq1;
+            std::vector<V3> gp0, gp1;
+            fk(rot0, pos0, gq0, gp0);
+            fk(rot1, pos1, gq1, gp1);
+            const int bu = r.arm_bones[1][0], bf = r.arm_bones[1][1], bh = r.arm_bones[1][2];
+            const V3 raw_d = rotate(qnorm(mul(r.basis, clip.body)), ik[1].delta_body);
+            const float l1_ref = len(gp0[bf] - gp0[bu]);
+            const float l2_ref = len(gp0[bh] - gp0[bf]);
+            V3 want_rel = (gp0[bh] - gp0[bu]) + raw_d;
+            const float wr_len = len(want_rel);
+            const float d_min = std::fabs(l1_ref - l2_ref) + 0.025f;
+            const float d_max = (l1_ref + l2_ref) * 0.992f;
+            if (wr_len > d_max)
+                want_rel = want_rel * (d_max / wr_len);
+            else if (wr_len < d_min)
+                want_rel = want_rel * (d_min / wr_len);
+            const V3 got_rel = gp1[bh] - gp1[bu];
+            const float pos_err = len(got_rel - want_rel);
+            const float l1_err = std::fabs(len(gp1[bf] - gp1[bu]) - l1_ref);
+            const float l2_err = std::fabs(len(gp1[bh] - gp1[bf]) - l2_ref);
+            const float hand_rot_err = qangle_deg(gq1[bh], gq0[bh]);
+            const bool ik_ok = pos_err < 0.002f && l1_err < 1e-4f && l2_err < 1e-4f && hand_rot_err < 0.1f;
+            std::printf("  hand_ik (R): pos_err=%.4fm, stretch=%.5fm/%.5fm, hand_rot=%.3f deg: %s\n",
+                        pos_err, l1_err, l2_err, hand_rot_err, ik_ok ? "PASS" : "FAIL");
+            if (!ik_ok)
+                ++bad;
+
+            // Predictive FK probe test: probe_bone_pos (hand + shoulder + wrist + reach) must match full FK to < 0.2 mm
+            V3 probed{}, probed_sh{}, probed_wr{};
+            float rmin = 0.0f, rmax = 0.0f;
+            const bool r_ok = r.probe_arm_reach(s, 1, rmin, rmax);
+            const bool p_ok = r.probe_bone_pos(clip, s, bh, 0.5f, probed, 1, &probed_sh, &probed_wr);
+            const Q inv_bm = conj(qnorm(mul(r.basis, clip.body)));
+            const V3 expect_body = rotate(inv_bm, gp0[bh]);
+            const V3 expect_sh = rotate(inv_bm, gp0[bu]);
+            const float probe_err = len(probed - expect_body);
+            const float sh_err = len(probed_sh - expect_sh);
+            const float wr_err = len(probed_wr - expect_body);
+            const bool reach_ok = r_ok && std::fabs(rmax - (l1_ref + l2_ref) * 0.992f) < 1e-4f && rmin > 0.0f;
+            const bool probe_pass = p_ok && reach_ok && probe_err < 0.0002f && sh_err < 0.0002f && wr_err < 0.0002f;
+            std::printf("  probe_bone_pos (R_Hand+sh+wr+reach): err=%.5fm, sh=%.5fm, wr=%.5fm, rmax=%.3fm: %s\n",
+                        probe_err, sh_err, wr_err, rmax, probe_pass ? "PASS" : "FAIL");
+            if (!probe_pass)
                 ++bad;
         }
     }
@@ -328,6 +428,8 @@ int main(int argc, char** argv)
     }
     for (int c = 0; c < 3; ++c)
         fails += run(clip, c);
+    std::printf("fingers on the game palm (v1.0.51):\n");
+    fails += run(clip, 0, true);
     std::printf(fails ? "FAILED\n" : "ALL PASS\n");
     return fails ? 1 : 0;
 }

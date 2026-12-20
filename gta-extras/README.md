@@ -4,6 +4,8 @@ What this fork adds on top of [CheesyPoofs346's release](https://github.com/Chee
 emotes with their props, the true loops, music from the dancers, and a Miku Miku Beam that fires. This is the version in the
 videos.
 
+**Based on VI Emotes v1.2.1**, as CheesyPoofs346's release is; v2.0's group emotes and Conga Line are in the main version, not here yet.
+
 **Status:** works in game (GTA VI 1.0.2.1 on VODKA 0.8.1 with VISE 0.9.0).
 
 ## Install
