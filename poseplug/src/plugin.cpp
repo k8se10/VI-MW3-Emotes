@@ -17,6 +17,7 @@
 
 #include <vise.hpp>
 
+#include "loop_fix.hpp"
 #include "pose_core.hpp"
 
 #include <windows.h>
@@ -288,7 +289,10 @@ struct Plugin {
 struct WavData {
     WAVEFORMATEX fmt{};
     std::vector<uint8_t> pcm;
+    uint32_t loop_begin = 0, loop_length = 0; // sample frames; 0 = all of it
 };
+
+float match_to_dance(const std::wstring& wav_path, WavData& intro, WavData& loop, bool& has_intro, bool has_loop);
 
 bool load_wav_file(const std::wstring& path, WavData& out)
 {
@@ -373,6 +377,7 @@ class MusicPlayer {
     bool has_loop_ = false;
     bool pending_loop_switch_ = false;
     bool should_loop_ = true;
+    float speed_ = 1.0f; // keeps an imported song in step with its dance
     bool paused_ = false;
     float vol_ = 0.55f;
     MusicPlace place_{};
@@ -402,7 +407,7 @@ class MusicPlayer {
                     continue;
                 // Disk I/O runs completely off the game tick thread with zero locks held
                 WavData in_w{}, lp_w{};
-                const bool hi = !req.intro_path.empty() && load_wav_file(req.intro_path, in_w);
+                bool hi = !req.intro_path.empty() && load_wav_file(req.intro_path, in_w);
                 if (req.gen != latest_gen_.load(std::memory_order_acquire))
                     continue;
                 const bool hl = !req.loop_path.empty() && load_wav_file(req.loop_path, lp_w);
@@ -410,6 +415,7 @@ class MusicPlayer {
                     continue;
                 if (!hi && !hl)
                     continue;
+                const float speed = req.should_loop && hl ? match_to_dance(req.loop_path, in_w, lp_w, hi, hl) : 1.0f;
 
                 std::unique_lock lock(mtx_);
                 if (req.gen != latest_gen_.load(std::memory_order_acquire))
@@ -422,6 +428,7 @@ class MusicPlayer {
                 has_intro_ = hi;
                 has_loop_ = hl;
                 should_loop_ = req.should_loop;
+                speed_ = speed;
                 // Respect any set_paused() / set_volume() calls that arrived while loading
                 const WAVEFORMATEX& first_fmt = hi ? intro_.fmt : loop_.fmt;
                 if (FAILED(xa_->CreateSourceVoice(&voice_, &first_fmt, XAUDIO2_VOICE_USEFILTER)) || !voice_) {
@@ -430,6 +437,7 @@ class MusicPlayer {
                 }
                 voice_->SetVolume(vol_);
                 apply_place_locked();
+                voice_->SetFrequencyRatio(speed_);
                 if (hi) {
                     XAUDIO2_BUFFER b{};
                     b.AudioBytes = static_cast<UINT32>(intro_.pcm.size());
@@ -444,6 +452,8 @@ class MusicPlayer {
                             lb.AudioBytes = static_cast<UINT32>(loop_.pcm.size());
                             lb.pAudioData = loop_.pcm.data();
                             lb.LoopCount = should_loop_ ? XAUDIO2_LOOP_INFINITE : 0u;
+                            lb.LoopBegin = should_loop_ ? loop_.loop_begin : 0u;
+                            lb.LoopLength = should_loop_ ? loop_.loop_length : 0u;
                             lb.Flags = should_loop_ ? 0u : XAUDIO2_END_OF_STREAM;
                             voice_->SubmitSourceBuffer(&lb);
                         } else {
@@ -455,6 +465,8 @@ class MusicPlayer {
                     lb.AudioBytes = static_cast<UINT32>(loop_.pcm.size());
                     lb.pAudioData = loop_.pcm.data();
                     lb.LoopCount = should_loop_ ? XAUDIO2_LOOP_INFINITE : 0u;
+                    lb.LoopBegin = should_loop_ ? loop_.loop_begin : 0u;
+                    lb.LoopLength = should_loop_ ? loop_.loop_length : 0u;
                     lb.Flags = should_loop_ ? 0u : XAUDIO2_END_OF_STREAM;
                     voice_->SubmitSourceBuffer(&lb);
                 }
@@ -642,10 +654,13 @@ public:
             if (has_loop_ && SUCCEEDED(xa_->CreateSourceVoice(&voice_, &loop_.fmt, XAUDIO2_VOICE_USEFILTER)) && voice_) {
                 voice_->SetVolume(vol_);
                 apply_place_locked();
+                voice_->SetFrequencyRatio(speed_);
                 XAUDIO2_BUFFER lb{};
                 lb.AudioBytes = static_cast<UINT32>(loop_.pcm.size());
                 lb.pAudioData = loop_.pcm.data();
                 lb.LoopCount = should_loop_ ? XAUDIO2_LOOP_INFINITE : 0u;
+                lb.LoopBegin = should_loop_ ? loop_.loop_begin : 0u;
+                lb.LoopLength = should_loop_ ? loop_.loop_length : 0u;
                 lb.Flags = should_loop_ ? 0u : XAUDIO2_END_OF_STREAM;
                 voice_->SubmitSourceBuffer(&lb);
                 if (!paused_)
@@ -2439,6 +2454,35 @@ void free_retired()
     }
 }
 
+// The song of an imported emote, joined and looped to fit its dance (loop_fix.hpp). Runs on the music loader thread.
+float match_to_dance(const std::wstring& wav_path, WavData& intro, WavData& loop, bool& has_intro, bool has_loop)
+{
+    const size_t end = wav_path.find_last_of(L'\\');
+    const size_t start = end == std::wstring::npos || !end ? end : wav_path.find_last_of(L'\\', end - 1);
+    if (start == std::wstring::npos)
+        return 1.0f;
+    const std::wstring name = wav_path.substr(start + 1, end - start - 1);
+    if (name.compare(0, 3, L"fn_") != 0)
+        return 1.0f;
+    Clip clip;
+    std::string err;
+    for (const std::wstring& dir : g.poses_dirs) {
+        if (!clip.load((dir + name + L".vian").c_str(), err)) {
+            clip = Clip{};
+            continue;
+        }
+        loopfix::Music m{{intro.fmt, std::move(intro.pcm)}, {loop.fmt, std::move(loop.pcm)}, has_intro, has_loop};
+        const float speed = loopfix::Match(m, clip);
+        intro.pcm = std::move(m.intro.pcm);
+        loop.pcm = std::move(m.loop.pcm);
+        loop.loop_begin = m.loop.begin;
+        loop.loop_length = m.loop.length;
+        has_intro = m.hasIntro;
+        return speed;
+    }
+    return 1.0f;
+}
+
 std::shared_ptr<const Clip> get_clip(const std::string& name, std::string& err)
 {
     g.clip_used[name] = now_s();
@@ -2449,6 +2493,8 @@ std::shared_ptr<const Clip> get_clip(const std::string& name, std::string& err)
         const std::wstring path = dir + std::wstring(name.begin(), name.end()) + L".vian";
         err.clear();
         if (c->load(path.c_str(), err)) {
+            if (name.compare(0, 3, "fn_") == 0)
+                loopfix::FixClip(*c);
             g.clips[name] = c;
             return c;
         }
