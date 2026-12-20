@@ -2644,6 +2644,7 @@ local GAME_PAD_AXES: { [string]: { hashes: { number }, invert: boolean } } = {
 
 -- Gameplay controls suppressed each tick while the emote wheel is open so L1/R1,
 -- Circle/B, Triangle/Y and Right Stick do not open the weapon wheel, punch or spin the camera.
+-- Each hash is joaat("INPUT_<NAME>").
 local WHEEL_BLOCK: { number } = {
     0xAC4BD4F1, -- weapon wheel (L1/LB)
     0xDE794E3E, -- cover (R1/RB)
@@ -2663,7 +2664,20 @@ local WHEEL_BLOCK: { number } = {
     0xF6BB7378, -- interact
     0xA987235F, -- look LR (camera)
     0xD2047988, -- look UD (camera)
+    0xDB096B85, -- duck (L3)
+    0x7F8D09B8, -- next camera (R3)
+    0x8FFC75D6, -- sprint
 }
+
+-- Only while the wheel is open: whoever still holds the stick or W walks on as soon as it closes.
+vx.move_block = {
+    0x4D8FB4C1, -- move LR
+    0xFDA83190, -- move UD
+}
+-- What must be let go after the wheel closes before the game gets its controls back
+vx.held_pad = { "LB", "RB", "LT", "RT", "A", "B", "X", "Y", "LS", "RS" }
+vx.held_keys = { "LMB", "RMB" }
+vx.wait_release = false
 
 local pad_prev: { [string]: boolean } = {}
 local pad_now: { [string]: boolean } = {}
@@ -2753,9 +2767,35 @@ local function block_wheel_controls()
     if not vise.native.available() then
         return
     end
+    -- the wheel's own button is read from the game on some pads: never block that one
+    local own = GAME_PAD_BTNS[settings.pad_button]
     for _, h in ipairs(WHEEL_BLOCK) do
-        call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
+        if not (own and table.find(own, h)) then
+            call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
+        end
     end
+    if ui.wheel_open then
+        for _, h in ipairs(vx.move_block) do
+            call("PAD::DISABLE_CONTROL_ACTION", "i32,u32,b->", 0, h, false)
+        end
+    end
+end
+
+-- A trigger, button or the right stick still held from the wheel would fire, aim or swing the
+-- camera the moment the game gets it back.
+function vx.still_held(): boolean
+    for _, btn in ipairs(vx.held_pad) do
+        if pad_down(btn) then
+            return true
+        end
+    end
+    for _, key in ipairs(vx.held_keys) do
+        if key_down(key) then
+            return true
+        end
+    end
+    local rx, ry = pad_axis("RX"), pad_axis("RY")
+    return rx * rx + ry * ry > 0.04
 end
 
 local function page_slots(): number
@@ -2796,8 +2836,10 @@ local function open_wheel(open: boolean)
             pad_now[btn] = d
             pad_prev[btn] = d
         end
+        vx.wait_release = false
     else
         block_grace_t = 0.20
+        vx.wait_release = true
     end
     pcall(vise.events.emit, "vi_emotes:pose", { cmd = "wheel", open = if open then "1" else "0" })
     if settings.slow_wheel then
@@ -2859,7 +2901,6 @@ local function wheel_input()
             select_slot(slot)
         end
     end
-    block_wheel_controls()
 end
 
 -- "forward" (W, or the left stick) and "other" moves (A, S, D, SPACE)
@@ -2899,13 +2940,17 @@ vise.on_tick(function(dt: number)
         end
     end
 
-    if block_grace_t > 0 then
+    if block_grace_t > 0 or vx.wait_release then
         if wheel_blocked_vehicle then
             block_grace_t = 0
+            vx.wait_release = false
         else
-            block_grace_t -= step
+            block_grace_t = math.max(block_grace_t - step, 0)
             if not ui.wheel_open then
                 block_wheel_controls()
+                if block_grace_t <= 0 and not vx.still_held() then
+                    vx.wait_release = false
+                end
             end
         end
     end
@@ -2928,6 +2973,7 @@ vise.on_tick(function(dt: number)
         if ui.wheel_open then
             open_wheel(false)
         end
+        vx.wait_release = false
         hold_down = false
         hold_t = 0
         move_t = 0
@@ -3012,6 +3058,7 @@ vise.on_tick(function(dt: number)
         if ui.wheel_open then
             open_wheel(false)
             block_grace_t = 0
+            vx.wait_release = false
         end
         hold_down = false
         hold_t = 0
@@ -3032,6 +3079,7 @@ vise.on_tick(function(dt: number)
             end
             if ui.wheel_open then
                 wheel_input()
+                block_wheel_controls() -- also on the tick a button closes the wheel
             end
         elseif hold_down then
             hold_down = false
