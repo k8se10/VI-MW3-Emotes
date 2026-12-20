@@ -18,9 +18,8 @@ version. The optional extra emotes come from [CheesyPoofs346/VI-Emotes](https://
 
 **No emotes are in this repository.** Clips, music, icons and props are downloaded from their authors' own releases.
 
-**Licences:** MIT ([`LICENSE`](LICENSE)), except the MW3 plugin's own code in `mw3/`, which keeps NCP's licence
-([`mw3/ncp/LICENSE`](mw3/ncp/LICENSE)): free to use, change and share with credit, never to be sold. The parts of it that
-come from VI Emotes stay MIT ([`mw3/LICENSE-VI-Emotes.txt`](mw3/LICENSE-VI-Emotes.txt)).
+**Licence:** MIT ([`LICENSE`](LICENSE)) for both versions, including the NCP plugin headers in `mw3/ncp/`. NCP itself has
+its own licence, which does not apply to this repository.
 
 There is no release here yet. The GTA VI install steps below still use upstream's downloads, without the changes above.
 
