@@ -46,7 +46,7 @@ int main(int, char** v)
     char text[1024];
     for (int i = 0; i < 90; ++i) {
         const float t = 6.0f + i / 60.0f;
-        const int n = snprintf(text, sizeof(text), "{\"v\":[1,0,0,0,0,1,0,1,0,0,0,0,0.647,1.15,%f,0,0,150,-40,0,150,10,1,1,0,1,%f,900,10,160,12,0.8,0.6,0,0,0,0,0,0]}", t, t - 5.4f);
+        const int n = snprintf(text, sizeof(text), "{\"v\":[1,0,0,0,0,1,0,1,0,0,0,0,0.647,1.15,%f,0,0,150,-40,0,150,10,1,1,0,1,%f,900,10,160,12,0.8,0.6,0,0,0,0,0,0,1,0,0,0,0,1,0,1,0,0,0,0,3.9,315000]}", t, t - 5.4f);
         on_event(nullptr, { "vi_emotes:miku", 14 }, { text, (size_t)n });
         std::fill(screen.begin(), screen.end(), uint8_t(0));
         QueryPerformanceCounter(&a); on_hud(nullptr, &d); QueryPerformanceCounter(&b);

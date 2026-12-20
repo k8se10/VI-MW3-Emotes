@@ -68,7 +68,8 @@ MW3 has no emotes, no third-person player and no way to play custom animations. 
 | NPCs put their weapons out of sight while they dance | ✅ |
 | The wheel keeps its buttons to itself: no walking, crouching or firing by accident as you choose or close it | ✅ |
 | Imported emotes loop where the dance really loops, instead of snapping back to the start | ✅ |
-| Miku Miku Beam with damage, knockback and the full stage show | 🚧 Being tested; only the [drawing plugin](mikufx/README.md) is here so far |
+| The pose plugin with the extra emotes' props, plus all of the above ([`poseplug-extras/`](poseplug-extras)) | ✅ |
+| Miku Miku Beam with damage, knockback and the full stage show | 🚧 Being tested; only the [drawing plugin](mikufx/README.md), which puts it into the game's own picture, is here so far |
 
 The first five are also offered to upstream in
 [pull request #17](https://github.com/skicarver522/VI-Emotes/pull/17).
@@ -98,7 +99,7 @@ the pose plugin with `poseplug\build\p.cmd`.
 
 | Gap | Where |
 |---|---|
-| Some extra emotes' songs skip when the dance comes round again, and a few loop at the wrong point | Both |
+| Some extra emotes' songs were cut short by their converter, so they jump back on the beat instead of playing on | Both |
 | About 2% of the extra emotes have twisted arms in their source clips | Both |
 | Glows and particles from Fortnite are missing from nearly every emote; they were never in the packs | Both |
 | Props show on your own character only | MW3 |

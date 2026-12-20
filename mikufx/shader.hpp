@@ -13,6 +13,16 @@ struct Shape { float4 m, x, y, p, c; }; // middle + kind, half axes + parameters
 StructuredBuffer<Shape> shapes : register(t0);
 struct P { float4 pos : SV_Position; float2 c : TEXCOORD0; nointerpolation uint id : TEXCOORD1; };
 
+#ifdef WORLD
+Texture2D<float> sceneMap : register(t1); // how far the game's own picture is at each pixel, in inches
+float4 Behind(float4 pos) // the four pixels around, so edges are not stepped
+{
+    int2 at = int2(pos.xy - 0.5), most = int2(size.xy) - 1;
+    return float4(sceneMap.Load(int3(at, 0)), sceneMap.Load(int3(min(at + int2(1, 0), most), 0)), sceneMap.Load(int3(min(at + int2(0, 1), most), 0)), sceneMap.Load(int3(min(at + 1, most), 0)));
+}
+#else
+float4 Behind(float4 pos) { return 1e6; }
+#endif
 static const float3 Teal = float3(0.10, 0.95, 0.85), Pink = float3(1.00, 0.25, 0.62), White = float3(1, 1, 1);
 float ramp(float x, float a, float b) { x = saturate((x - a) / (b - a)); return x * x * (3 - 2 * x); }
 float bump(float x, float a, float b, float c) { return ramp(x, a, b) * (1 - ramp(x, b, c)); }
@@ -27,6 +37,9 @@ P Corner(uint v : SV_VertexID, uint id : SV_InstanceID)
     o.id = id;
     float2 c = float2(v & 1 ? 1 : -1, v & 2 ? 1 : -1);
     if (s.m.w == 0) { o.pos = float4(c, 0.5, 1); o.c = c; return o; }
+#ifdef WORLD
+    if (s.m.w == 6) { o.pos = float4(c, 0.5, 1); o.c = c; return o; }
+#endif
     if (s.m.w == 4 || s.m.w == 7) c.y = c.y * 0.5 + 0.5; // these stand on their middle
     o.c = c;
     float3 p = s.m.xyz + s.x.xyz * c.x + s.y.xyz * c.y;
@@ -35,14 +48,14 @@ P Corner(uint v : SV_VertexID, uint id : SV_InstanceID)
     return o;
 }
 
-float4 Beam(float2 c)
+float4 Beam(float2 c, float d)
 {
     float3 ray = ahead.xyz + right.xyz * (c.x * 0.5 / right.w) + up.xyz * (c.y * 0.5 / up.w), eye = -from.xyz;
     float a = dot(ray, ray), b = dot(ray, way.xyz), r = dot(ray, eye), w = dot(way.xyz, eye), inch = 1 / (up.w * size.y);
     float3 light = 0;
     float cover = 0;
     if (power.x > 0.001) {
-        float q = clamp((a * w - b * r) / max(a - b * b, 1e-4 * a), 0, power.w), t = max(0, (q * b - r) / a);
+        float q = clamp((a * w - b * r) / max(a - b * b, 1e-4 * a), 0, power.w), t = clamp((q * b - r) / a, 0, d);
         q = clamp(w + b * t, 0, power.w);
         float3 gap = eye + ray * t - way.xyz * q;
         float off2 = dot(gap, gap), plain = 17 * power.x * (0.45 + 0.55 * saturate(q / 45));
@@ -58,12 +71,12 @@ float4 Beam(float2 c)
         cover = max(body * 0.92, edge * 0.8) * power.x;
     }
     float ball = 3 + 8 * power.y + 10 * power.x;
-    float3 g = eye + ray * max(0, -r / a);
+    float3 g = eye + ray * clamp(-r / a, 0, d);
     float b2 = dot(g, g) / (ball * ball);
     light += (Teal * (exp(-b2) * 1.4 + exp(-b2 * 0.15) * 0.25) + White * exp(-b2 * 5)) * (power.y * 1.3 + power.x);
     if (eyeEnd.w > 0 && power.x > 0.001) {
         float wide = 34 + 6 * sin(power.z * 47);
-        g = eyeEnd.xyz + ray * max(0, -dot(ray, eyeEnd.xyz) / a);
+        g = eyeEnd.xyz + ray * clamp(-dot(ray, eyeEnd.xyz) / a, 0, d);
         b2 = dot(g, g) / (wide * wide);
         light += (Teal * (exp(-b2) + exp(-b2 * 0.15) * 0.3) + White * exp(-b2 * 4)) * (power.x * 1.2);
     }
@@ -151,23 +164,44 @@ float4 Sparkle(float2 c, int kind, float3 colour, float alpha)
     } else s = saturate((0.5 - max(a.x * 0.866 - c.y * 0.5, c.y)) * 6);
     return float4(colour * s, kind >= 2 ? s * 0.5 : 0) * alpha;
 }
-float4 Draw(P i) : SV_Target
+float4 Shade(Shape s, P i, float px)
 {
-    Shape s = shapes[i.id];
-    float px = i.pos.w / (length(s.x.xyz) * up.w * size.y);
     switch ((int)s.m.w) {
-    case 0: return Beam(i.c);
     case 1: return Count(i.c, px, (int)s.x.w, s.y.w);
     case 2: return Star(i.c, px, s.x.w, s.y.w, s.p.x);
     case 3: return Bars(i.c, px, s.x.w, s.y.w, s.p.x);
     case 4: return Spot(i.c, s.x.w, s.y.w);
     case 5: return Burst(i.c, px, s.x.w, s.y.w, s.p.x, s.p.y);
-    case 6: return Floor(i.c, s.x.w, s.y.w, s.p.x, s.p.y, s.p.z);
     case 7: { float k = s.x.w * (1 - i.c.y), core = exp(-i.c.x * i.c.x * 140); return float4((Teal * exp(-i.c.x * i.c.x * 12) + core) * (k * 1.4), core * k); }
     default: return Sparkle(i.c, (int)s.x.w, s.c.rgb, s.y.w);
     }
 }
+float4 Draw(P i) : SV_Target
+{
+    Shape s = shapes[i.id];
+    float4 scene = Behind(i.pos);
+    if (s.m.w == 0) {
+        // Near an edge the four distances differ: the mean of the nearest's and the farthest's light, by how many there are.
+        float near = min(min(scene.x, scene.y), min(scene.z, scene.w)), far = max(max(scene.x, scene.y), max(scene.z, scene.w));
+        float4 light = Beam(i.c, far);
+        return far - near > 4 ? lerp(Beam(i.c, near), light, dot(step((near + far) * 0.5, scene), 0.25)) : light;
+    }
+#ifdef WORLD
+    if (s.m.w == 6) { // the rings lie on whatever the ground does there
+        float2 at = i.pos.xy / size.xy;
+        float3 ray = ahead.xyz + right.xyz * ((at.x - 0.5) / right.w) + up.xyz * ((0.5 - at.y) / up.w);
+        float3 p = ray * scene.x - s.m.xyz;
+        float2 c = p.xy / s.x.w;
+        return Floor(c, s.x.w, s.y.w, s.p.x, s.p.y, s.p.z) * (exp(-abs(p.z) * 0.25) * step(dot(c, c), 1));
+    }
+#endif
+    if (s.m.w == 6) return Floor(i.c, s.x.w, s.y.w, s.p.x, s.p.y, s.p.z);
+    float seen = dot(saturate((scene - i.pos.w) * 0.25 + 0.5), 0.25);
+    if (seen <= 0) return 0;
+    return Shade(s, i, i.pos.w / (length(s.x.xyz) * up.w * size.y)) * seen;
+}
 
+#ifndef WORLD
 Texture2D<float4> lightMap : register(t0);
 float4 Whole(uint v : SV_VertexID) : SV_Position { return float4(v == 1 ? 3 : -1, v == 2 ? 3 : -1, 0.5, 1); }
 // Cover is the larger of the cover and the brightest colour, so light always shows when the picture is laid over the game.
@@ -179,5 +213,42 @@ float4 Finish(float4 pos : SV_Position) : SV_Target
     float noise = frac(52.9829189 * frac(dot(pos.xy, float2(0.06711056, 0.00583715)))) - 0.5; // instead of steps in faint glow
     return float4(saturate(l.rgb / a), saturate(a + noise / 255));
 }
+#else
+// ---- Into the game's own picture, right after it is upscaled and before its exposure, glow and HUD ----
+Texture2D<float> depthMap : register(t2);
+Texture2D<float4> lightMap : register(t3);
+RWTexture2D<float> sceneOut : register(u0);
+RWTexture2D<float4> picture : register(u1);
+RWStructuredBuffer<float4> level : register(u2); // x = the picture's usual brightness, kept from frame to frame
+cbuffer Extra : register(b1) { float near, far, depthWidth, depthHeight; float brightness, again, spare0, spare1; };
+
+[numthreads(8, 8, 1)] void Distances(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= uint2(size.xy))) return;
+    float d = depthMap.Load(int3((id.xy + 0.5) / size.xy * float2(depthWidth, depthHeight), 0)); // 1 near, 0 far
+    sceneOut[id.xy] = min(near * far / max(d * (far - near) + near, 1e-6), 1e6);
+}
+[numthreads(1, 1, 1)] void Measure(uint3 id : SV_DispatchThreadID)
+{
+    float sum = 0;
+    for (int y = 0; y < 18; ++y) for (int x = 0; x < 32; ++x) {
+        float3 c = picture[uint2((float2(x, y) + 0.5) / float2(32, 18) * size.xy)].rgb;
+        float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+        sum += log2(l > 1e-5 && l < 1e5 ? l : 1e-5);
+    }
+    float now = sum / 576, was = level[0].x;
+    level[0] = float4(again > 0 || !(abs(was) < 40) ? now : lerp(was, now, 0.08), now, 0, 0);
+}
+[numthreads(8, 8, 1)] void Merge(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= uint2(size.xy))) return;
+    float4 l = lightMap.Load(int3(id.xy, 0));
+    if (max(l.a, max(l.r, max(l.g, l.b))) < 0.002) return;
+    // The colours are made for a screen; the game's picture holds light itself. White is eight times its usual brightness.
+    float3 light = pow(min(max(l.rgb, 0), 3), 2.2) * exp2(level[0].x) * 8 * brightness;
+    float4 was = picture[id.xy];
+    picture[id.xy] = float4(was.rgb * saturate(1 - l.a) + light, was.a);
+}
+#endif
 )HLSL";
 }

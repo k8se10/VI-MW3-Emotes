@@ -12,6 +12,7 @@ namespace loopfix {
 struct Dance {
     bool found = false, doubled = false;
     double start = 0, length = 0; // seconds: where the loop starts and how long it lasts
+    bool loose = false;           // the last frame was missing: the length is good to two frames, not one
 };
 
 // Mean angle between two frames, in degrees.
@@ -30,13 +31,35 @@ inline float Apart(const vip::Clip& c, size_t a, size_t b)
 inline Dance FixClip(vip::Clip& c)
 {
     Dance out;
-    const uint32_t ls = c.loop_start, n = c.frames - ls;
+    uint32_t ls = c.loop_start, n = c.frames - ls;
     if (!c.loop || n < 20 || c.entries.empty()) return out;
-    if (ls && std::abs(static_cast<int>(n) - static_cast<int>(ls)) <= 2) {
+    // A pose held still at the end of a moving dance is filling, and so is the frame it holds.
+    const auto held = [&c](uint32_t from, uint32_t end) {
+        uint32_t still = 0;
+        while (from + still + 20 < end && Apart(c, end - 2 - still, end - 1 - still) < 0.005f) ++still;
+        return still >= 3 ? still + 1 : 0;
+    };
+    if (ls >= 20) { // the same frames twice? Either copy may be cut a little short or filled up
+        const uint32_t tail = held(ls, c.frames), moving = std::min(ls, n - tail);
         float sum = 0;
         int count = 0;
-        for (uint32_t f = 0; f < std::min(ls, n); f += 3, ++count) sum += Apart(c, f, ls + f);
-        out.doubled = sum / count < 2;
+        for (uint32_t f = 0; f < moving; f += 3, ++count) sum += Apart(c, f, ls + f);
+        out.doubled = sum / count < (std::abs(static_cast<int>(n) - static_cast<int>(ls)) <= 2 ? 2.5f : 3.0f) && moving * 100 > ls * 85;
+        if (out.doubled) {
+            // The second copy often ends in the dance's very first pose. That looks like a loop that closes, but the first
+            // copy, which stops one frame earlier, shows where the dance really was: go by that one then.
+            const bool even = std::abs(static_cast<int>(n) - static_cast<int>(ls)) <= 2;
+            out.loose = !even || Apart(c, 0, ls - 1) > Apart(c, ls, c.frames - 1) + 15;
+            if (out.loose) {
+                c.frames = ls - held(0, ls);
+                c.data.resize(static_cast<size_t>(c.frames) * c.stride());
+            } else {
+                c.data.erase(c.data.begin(), c.data.begin() + static_cast<ptrdiff_t>(ls * c.stride()));
+                c.frames = n;
+            }
+            c.loop_start = ls = 0;
+            n = c.frames;
+        }
     }
     const uint32_t last = c.frames - 1, room = n - 12;
     std::vector<float> rest(room), steps(n - 1);
@@ -58,15 +81,11 @@ inline Dance FixClip(vip::Clip& c)
         uint32_t j = 0;
         while (rest[j] > least + std::fmax(0.3f, 0.15f * step)) ++j;
         while (j + 1 < rest.size() && rest[j + 1] < rest[j]) ++j;
-        from = j + 1;
+        from = out.loose ? j : j + 1; // the missing last frame is the one at j
         length = n - from;
         start = from;
     }
-    if (out.doubled) {
-        c.data.erase(c.data.begin(), c.data.begin() + static_cast<ptrdiff_t>(ls * c.stride()));
-        c.frames = n;
-        c.loop_start = from;
-    } else if (ls && Apart(c, ls - 1, ls) > 4 * step + 15 && Apart(c, ls - 1, ls + from) < 2.5f * step + 3) {
+    if (ls && Apart(c, ls - 1, ls) > 4 * step + 15 && Apart(c, ls - 1, ls + from) < 2.5f * step + 3) {
         // The intro already leads into the loop, and the start of the dance was repeated between the two.
         c.data.erase(c.data.begin() + static_cast<ptrdiff_t>(ls * c.stride()), c.data.begin() + static_cast<ptrdiff_t>((ls + from) * c.stride()));
         c.frames -= from;
@@ -84,10 +103,10 @@ inline Dance FixClip(vip::Clip& c)
 }
 
 // How far a length is from a whole number of dance loops, and that number; a clip's length is only known to the frame.
-inline bool Whole(double seconds, double loop, int& times)
+inline bool Whole(double seconds, double loop, int& times, bool loose = false)
 {
     times = std::max(1, static_cast<int>(seconds / loop + 0.5));
-    return std::fabs(seconds - times * loop) <= std::fmin(0.12, 0.045 * times);
+    return std::fabs(seconds - times * loop) <= (loose ? 0.06 * times : std::fmin(0.12, 0.045 * times));
 }
 
 // The notes of a song, as loudness rises every 10 ms, to find after how long its beat comes round again.
@@ -206,7 +225,7 @@ inline double FixSong(audio::Music& m, const Dance& d, bool cut, How* how = null
         const Beat beat(loud, std::min(heard, end / block));
         double inside, fits;
         int k = 1;
-        if (Whole(sound, d.length, times)) { // 2. all of it repeats
+        if (Whole(sound, d.length, times, d.loose)) { // 2. all of it repeats
             period = sound;
             loop = period / times;
             *how = kFromStart;

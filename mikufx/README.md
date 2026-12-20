@@ -3,21 +3,38 @@
 Draws the Miku Miku Beam in GTA VI with real light and at the screen's own resolution, using the same shader maths as the
 [MW3 version](../mw3/README.md#miku-miku-beam).
 
-**Status:** works in an offline test; not yet confirmed in game. The script that drives it is not in this repository yet, so
-the plugin does nothing useful on its own.
+**Status:** works in offline tests; drawing into the game's own picture is not yet confirmed in game. The script that drives
+it is not in this repository yet, so the plugin does nothing useful on its own.
 
-- Needs [VISE](https://github.com/letilav0/VISE) 0.9.0 or newer, for canvases.
-- It draws offscreen on a small Direct3D 11 device of its own and hands VISE the finished picture. At 1920x1080 that took
-  about 1.2 ms a frame on an RTX 2080 Ti, with no game running beside it.
-- It is drawn over the game, so walls and people do not hide it.
+## How it draws
+
+- **Into the game (needs DLSS on in VODKA, DLAA included).** VODKA has NVIDIA's DLSS finish every frame. That call comes
+  with how far away every pixel is, and returns the picture before exposure and HUD. The plugin adds the effects right there:
+  people, cars and walls hide them, the rings lie on the ground, and the game's own exposure and glow act on them.
+- **On top of the game, without DLSS.** It draws offscreen on a small Direct3D 11 device of its own and VISE shows the
+  picture. Nothing hides the effects then. Needs [VISE](https://github.com/letilav0/VISE) 0.9.0 or newer.
+
+It follows the DLSS call in memory while the game runs. No file of NVIDIA's, VODKA's or the game's is changed.
+
+`plugins/vi-miku-fx.ini` is read again every second:
+
+| Setting | What it does |
+|---|---|
+| `[World] Enabled` | 1 = into the game, 0 = on top of it |
+| `Brightness` | In percent. White is about eight times as bright as the picture usually is |
+| `Lead` | Try 1 if the effects trail behind when the camera turns |
+
+## Files
 
 | File | What it does |
 |---|---|
-| `plugin.cpp` | Messages from the script, the drawing thread, VISE's canvases |
+| `plugin.cpp` | Messages from the script, following DLSS, VISE's canvases |
 | `scene.hpp` | One moment of the emote as a list of flat shapes, and the particles |
-| `shader.hpp`, `gpu.hpp` | What each shape looks like, and drawing them into a picture |
-| `test.cpp` | Draws six moments into files and times them |
-| `test_host.cpp` | Runs the built plugin against a stand-in for VISE |
-| `sdk/` | VISE 0.9.0's plugin header (MIT) |
+| `shader.hpp` | What each shape looks like |
+| `world.hpp` | Drawing into the game's own picture (Direct3D 12) |
+| `gpu.hpp` | Drawing on top of the game (Direct3D 11) |
+| `test.cpp`, `test_world.cpp` | Draw moments into files: on their own, and into a made-up street with D3D12's checking layer on |
+| `test_host.cpp`, `test_dlss.cpp` | Run the built plugin against stand-ins for VISE and DLSS |
+| `sdk/`, `minhook/` | VISE 0.9.0's plugin header (MIT) and MinHook (BSD 2-clause) |
 
 Build: `build.bat` from a 64-bit Visual Studio command prompt.

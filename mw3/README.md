@@ -40,7 +40,8 @@ once installed). The download needs about as much free space again while it inst
   forward.
 - About half of these emotes were converted without their loop point: the dance snapped back to its very start and the song
   restarted in the middle. The plugin finds where each dance really loops, joins its song again, and repeats the two
-  together. Files on disk are not changed.
+  together. A few more end in the first pose of the dance, which hid where they loop; those are found too. Files on disk are not
+  changed.
 - The glows, particles and other effects these emotes have in Fortnite are not in the packs. Their author ported effects for
   two emotes, for GTA VI only, and lists the rest as unfinished.
 - Turning it off hides them again; the files stay until you delete the `extra` folder.
