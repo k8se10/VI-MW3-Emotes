@@ -28,3 +28,10 @@ __pycache__/
 Thumbs.db
 .vscode/
 .vs/
+
+# Local backups
+*.bak
+*.bak-*
+*.pre-vise.bak
+scripts/*.bak-*
+dist/

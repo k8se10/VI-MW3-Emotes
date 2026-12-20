@@ -91,6 +91,15 @@ int main()
     const auto* out = reinterpret_cast<const int16_t*>(m.loop.pcm.data());
     check(m.loop.begin >= 8 && std::equal(out + m.loop.begin - 8, out + m.loop.begin, out + m.loop.begin + m.loop.length - 8), "without a break in the sound");
 
+    // Many copies end in the very first pose of the dance, which looks as if it loops there.
+    vip::Clip odd = dance(true);
+    const std::vector<float> pose(odd.data.begin(), odd.data.begin() + static_cast<ptrdiff_t>(odd.stride()));
+    odd.data.insert(odd.data.end(), pose.begin(), pose.end());
+    ++odd.frames;
+    odd.close_loop();
+    const loopfix::Dance d = loopfix::FixClip(odd);
+    check(d.found && d.loose && std::fabs(d.length * odd.fps - kLoop) < 1.5 && std::fabs(d.start * odd.fps - kLead) < 1.5, "a copy that ends in the dance's first pose is seen through");
+
     std::printf("%s\n", failed ? "FAILED" : "ALL PASS");
     return failed != 0;
 }

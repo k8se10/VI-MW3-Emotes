@@ -21,6 +21,7 @@
 #include "pose_core.hpp"
 
 #include <windows.h>
+#include <intrin.h>
 #include <xaudio2.h>
 
 #pragma comment(lib, "user32.lib")
@@ -36,6 +37,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -96,6 +98,20 @@ constexpr GameFn kPauseUserFn{0x0523C900u, {0x8A, 0x05, 0xDA, 0x19, 0x98, 0x05, 
 constexpr GameFn kPauseSysFn{0x0523C910u, {0x0F, 0xB6, 0x05, 0xCA, 0x19, 0x98, 0x05, 0xC3, 0xCC, 0xCC}};
 constexpr GameFn kAudioEngineFn{0x052459F0u, {0x48, 0x8B, 0x05, 0xC1, 0x30, 0x2B, 0x02, 0xC3, 0xCC, 0xCC}};
 
+// Engine shop menu / UI state (GTA VI 1.0.2.1):
+//   0x03E8E790: MISC::_ON_SHOP_MENU_TOGGLED(bool open)
+//   0x068BECC0: g_CurrentShopHash (0xFFFFFFFF outside shops; set by _TELEMETRY_SHOP_ENTRY, cleared by _TELEMETRY_SHOP_EXIT)
+//   0x0AB73228: UI state singleton pointer (+0x3128 ui_state, +0x311C script_ui_state_hash)
+constexpr uint64_t kShopToggleRva = 0x03E8E790u;
+constexpr uint8_t kShopToggleStart[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89};
+constexpr uint64_t kCurrentShopHashRva = 0x068BECC0u;
+constexpr uint64_t kUiStateMgrPtrRva = 0x0AB73228u;
+constexpr GameFn kShopEntryFn{0x026332B0u, {0x89, 0x0D, 0x0A, 0xBA, 0x28, 0x04, 0xC5, 0xF8, 0x10, 0x02}};
+constexpr GameFn kShopExitFn{0x05EB7C00u, {0xC5, 0xF8, 0x57, 0xC0, 0xC7, 0x05, 0xB2, 0x70, 0xA0, 0x00}};
+constexpr GameFn kUiStateFn{0x05F360A0u, {0x48, 0x8B, 0x05, 0x81, 0xD1, 0xC3, 0x04, 0x89, 0x88, 0x28}};
+
+using NativeWrapFn = void(void* ctx);
+
 using EvalPoseFn = uintptr_t(void* state, float* frame, uint8_t* records, uintptr_t defaults);
 using JobFn = uint8_t(void* job);
 using HandleToEntityFn = void*(const void* handle16);
@@ -140,6 +156,7 @@ struct Active {
     // Loop-1 vs Loop-N full 817-bone diff + loop-wrap & post-blend cloth/expression solver reset
     bool blend_reset_done = false;
     double hlp_live_t = -1.0;
+    bool fixed_facing = false;        // group emote partner: face the entity heading, never the live pose's 180 flip
     double dormant_t = 0.0;           // wall time this NPC slot went dormant (state == nullptr: no skeleton yet)
     std::atomic<int> seen{0};         // pose/fast-pose passes that matched this slot's skeleton
     std::atomic<int> bail{0};         // why apply() last gave up: 1 prep, 2 frame, 3 bone count, 4 posed mask
@@ -161,6 +178,8 @@ struct Active {
     void* state = nullptr;
     uint8_t handle[16]{};
     double t_start = 0;               // clip playback clock origin (synced/phase-matched)
+    double t_origin = 0.0;            // original emote clock origin (preserved across stand<->walk keep_phase)
+    double origin_intro = -1.0;       // 1.0.59: intro length (s) of the timeline t_origin belongs to; <0 = this clip's
     double t_created = 0;             // wall-clock creation time (drives blend-in and timeout)
     float blend_in = kBlendIn;
     std::atomic<float> rate{1.0f};    // playback speed multiplier (walking stride sync)
@@ -203,6 +222,14 @@ struct Active {
     std::string note;
 };
 
+struct HandIKSlot {
+    std::atomic<float> dx{0.0f};      // ped canonical body frame: +X right (m)
+    std::atomic<float> dy{0.0f};      // ped canonical body frame: +Y forward (m)
+    std::atomic<float> dz{0.0f};      // ped canonical body frame: +Z up (m)
+    std::atomic<float> w{0.0f};       // 0..1 blend weight
+    std::atomic<double> stamp{0.0};   // anim_now_s() of last update (auto-decays if stale)
+};
+
 struct Slot {
     std::atomic<Active*> cur{nullptr};
     std::atomic<Active*> prev{nullptr}; // the clip it is blending away from
@@ -217,16 +244,18 @@ struct Slot {
     void* reset_done_solvers[8]{};
     int reset_done_cnt = 0;
     double rearm_t = 0.0;               // script tick: wall time this slot was last re-armed (stale recovery)
+    HandIKSlot hand_ik[2];              // 0 = L arm, 1 = R arm (group emote height-aware 3D hand contact IK)
 };
 
 struct Plugin {
     vise::Host host{nullptr};
     uint64_t base = 0;
-    vise_handle_t hook{}, fast_pose_hook{}, cloth_hook{}, expr_hook{}, tick{}, sub{};
+    vise_handle_t hook{}, fast_pose_hook{}, cloth_hook{}, expr_hook{}, shop_toggle_hook{}, tick{}, sub{};
     EvalPoseFn* original = nullptr;
     JobFn* fast_pose_original = nullptr;
     JobFn* cloth_original = nullptr;
     JobFn* expr_original = nullptr;
+    NativeWrapFn* shop_toggle_original = nullptr;
     HandleToEntityFn* handle_to_entity = nullptr;
     EntityToHandleFn* entity_to_handle = nullptr;
     PedSkeletonFn* ped_skeleton = nullptr;
@@ -243,8 +272,12 @@ struct Plugin {
     Slot slots[kSlots];
     std::atomic<int> slot_hi{0};      // highest active slot index + 1 (fast scan on pose/cloth/expr hooks)
     std::vector<Active*> retired;     // freed by the tick once no pose thread can hold them
-    std::map<std::string, std::shared_ptr<const Clip>> clips; // loaded clips (script tick only)
+    std::mutex clips_mtx;
+    std::map<std::string, std::shared_ptr<const Clip>> clips; // loaded clips (shared with background preloader)
     std::map<std::string, double> clip_used;
+    std::atomic<bool> preload_stop{false};
+    std::atomic<int> preload_done_cnt{-1};
+    HANDLE preload_thread = nullptr;
     std::vector<std::wstring> poses_dirs;
     std::wstring scripts_dir;
     double log_t = 0;
@@ -256,9 +289,11 @@ struct Plugin {
     std::wstring ini_path;
     std::atomic<bool> arm_elbow_hinge{false};  // v1.2 forced elbow hinge + GTA VI bind forearm twist
     std::atomic<bool> arm_clav_clamp{false};   // v1.2 clavicle soft-clamp (~32 deg from bind)
+    std::atomic<bool> finger_game_palm{true};  // v1.0.51 game metacarpals + clip-local fingers
     std::atomic<int> arm_helper_mode{1};       // 0 = live helpers (v1.1.1), 1 = guard runaway helpers, 2 = full bind reset (v1.2)
     std::atomic<float> arm_helper_max_deg{75.0f};
     std::atomic<float> arm_helper_max_mm{80.0f};
+    std::atomic<bool> diag_loop_diff{false};
     std::string arm_cfg_logged;
 
     // Shared pausable clock (freezes both animation playback and music on game pause)
@@ -276,12 +311,33 @@ struct Plugin {
     HANDLE pause_thread = nullptr;
     bool last_reported_paused = false;
 
-    // Mouse wheel hook while the emote wheel is open
+    // Mouse wheel hook & universal other-mod input gate while the emote wheel is open
     std::atomic<bool> wheel_open{false};
+    std::atomic<bool> wheel_hold{false};
+    std::atomic<uint64_t> wheel_lock_until_ms{0};
     std::atomic<int> wheel_accum{0};
+    std::atomic<int> mouse_dx{0};
+    std::atomic<int> mouse_dy{0};
+    std::atomic<int> mouse_lmb{0};
+    std::atomic<int> mouse_rmb{0};
+    std::atomic<bool> swallowed_lmb{false};
+    std::atomic<bool> swallowed_rmb{false};
+    std::atomic<bool> ll_need_reset{true};
+    std::atomic<uint64_t> mouse_last_raw_ms{0};
+    std::atomic<uint32_t> mouse_src_mask{0};
+    uint32_t mouse_src_logged = 0;
     DWORD self_pid = 0;
     DWORD wheel_tid = 0;
     HANDLE wheel_thread = nullptr;
+
+    // Engine shop menu / UI state watcher (blocks emote wheel in clothing stores, barbers, shops)
+    bool shop_hash_ready = false;
+    bool ui_state_ready = false;
+    std::atomic<bool> shop_menu_open{false};
+    bool last_reported_shop = false;
+    bool last_reported_in_shop = false;
+    uint32_t last_ui_state = 0;
+    uint32_t last_script_ui_hash = 0;
 };
 
 // ---- Sample-accurate XAudio2 emote music player (supports true pause/resume & gapless loops) ----
@@ -364,6 +420,8 @@ class MusicPlayer {
     HANDLE loader_thread_ = nullptr;
     bool stop_loader_ = false;
     bool has_req_ = false;
+    bool stop_voice_req_ = false;
+    uint64_t stop_gen_ = 0;
     LoadReq pending_req_{};
     std::atomic<uint64_t> latest_gen_{0};
 
@@ -379,6 +437,7 @@ class MusicPlayer {
     bool should_loop_ = true;
     float speed_ = 1.0f; // keeps an imported song in step with its dance
     bool paused_ = false;
+    uint64_t active_gen_ = 0;
     float vol_ = 0.55f;
     MusicPlace place_{};
 
@@ -393,15 +452,33 @@ class MusicPlayer {
         for (;;) {
             WaitForSingleObject(req_ev_, INFINITE);
             for (;;) {
+                bool do_stop_voice = false;
+                uint64_t sgen = 0;
                 LoadReq req{};
                 {
                     std::unique_lock lk(req_mtx_);
                     if (stop_loader_)
                         return;
-                    if (!has_req_)
+                    if (stop_voice_req_) {
+                        stop_voice_req_ = false;
+                        do_stop_voice = true;
+                        sgen = stop_gen_;
+                    } else if (!has_req_) {
                         break;
-                    req = std::move(pending_req_);
-                    has_req_ = false;
+                    } else {
+                        req = std::move(pending_req_);
+                        has_req_ = false;
+                    }
+                }
+                if (do_stop_voice) {
+                    if (sgen != latest_gen_.load(std::memory_order_acquire))
+                        continue;
+                    std::unique_lock lock(mtx_);
+                    if (sgen != latest_gen_.load(std::memory_order_acquire))
+                        continue;
+                    stop_voice_locked();
+                    paused_ = false;
+                    continue;
                 }
                 if (req.gen != latest_gen_.load(std::memory_order_acquire))
                     continue;
@@ -438,6 +515,7 @@ class MusicPlayer {
                 voice_->SetVolume(vol_);
                 apply_place_locked();
                 voice_->SetFrequencyRatio(speed_);
+                active_gen_ = req.gen;
                 if (hi) {
                     XAUDIO2_BUFFER b{};
                     b.AudioBytes = static_cast<UINT32>(intro_.pcm.size());
@@ -554,6 +632,7 @@ class MusicPlayer {
         has_intro_ = false;
         has_loop_ = false;
         pending_loop_switch_ = false;
+        active_gen_ = 0;
     }
 
     static bool same_fmt(const WAVEFORMATEX& a, const WAVEFORMATEX& b)
@@ -593,6 +672,7 @@ public:
             std::unique_lock lk(req_mtx_);
             pending_req_ = {gen, intro_path, loop_path, should_loop};
             has_req_ = true;
+            stop_voice_req_ = false;
         }
         if (req_ev_)
             SetEvent(req_ev_);
@@ -601,10 +681,26 @@ public:
 
     void stop()
     {
-        latest_gen_.fetch_add(1u, std::memory_order_acq_rel);
-        std::unique_lock lock(mtx_);
-        stop_voice_locked();
-        paused_ = false;
+        const uint64_t gen = latest_gen_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        {
+            // Immediate non-blocking silence if uncontended; DestroyVoice runs off-thread in loader_loop()
+            std::unique_lock lock(mtx_, std::try_to_lock);
+            if (lock.owns_lock()) {
+                if (voice_)
+                    voice_->Stop(0);
+                pending_loop_switch_ = false;
+                active_gen_ = 0;
+                paused_ = false;
+            }
+        }
+        {
+            std::unique_lock lk(req_mtx_);
+            has_req_ = false;
+            stop_voice_req_ = true;
+            stop_gen_ = gen;
+        }
+        if (req_ev_)
+            SetEvent(req_ev_);
     }
 
     void set_volume(float vol)
@@ -641,8 +737,10 @@ public:
 
     void tick()
     {
-        std::unique_lock lock(mtx_);
-        if (!voice_ || !pending_loop_switch_ || paused_)
+        std::unique_lock lock(mtx_, std::try_to_lock);
+        if (!lock.owns_lock() || !voice_ || !pending_loop_switch_ || paused_)
+            return;
+        if (active_gen_ != latest_gen_.load(std::memory_order_acquire))
             return;
         XAUDIO2_VOICE_STATE st{};
         voice_->GetState(&st, XAUDIO2_VOICE_NOSAMPLESPLAYED);
@@ -676,6 +774,7 @@ public:
             std::unique_lock lk(req_mtx_);
             stop_loader_ = true;
             has_req_ = false;
+            stop_voice_req_ = false;
         }
         if (req_ev_)
             SetEvent(req_ev_);
@@ -1344,6 +1443,7 @@ bool prepare(Active& a, const float* frame, const uint8_t* records, int fast_n)
     for (int& b : a.skel.entry_bone)
         if (b >= n)
             b = -1;
+    a.rt.keep_game_palm = g.finger_game_palm.load(std::memory_order_relaxed);
     if (!a.rt.prepare(*a.clip, a.skel)) {
         a.note = a.rt.note;
         return false;
@@ -1437,7 +1537,7 @@ bool prepare(Active& a, const float* frame, const uint8_t* records, int fast_n)
     a.live_lpos = std::move(live_lpos);
     a.chosen_pos = std::move(chosen_pos);
     a.live_legs_complete = legs_complete;
-    a.rt.configure_grounding(*a.clip, a.skel, a.chosen_pos, a.live_lrot, a.live_lpos, a.live_legs_complete);
+    a.rt.configure_grounding(*a.clip, a.skel, a.chosen_pos, a.live_lrot, a.live_lpos, a.live_legs_complete, !a.fixed_facing);
 
     // Collect unwritten shoulder/arm helper subtrees strictly under the 8 arm bones
     // (Clavicles, UpperArms, Forearms, Hands). Skipping `in_write[b]` keeps all 67 posed SKEL_*
@@ -1478,8 +1578,9 @@ bool prepare(Active& a, const float* frame, const uint8_t* records, int fast_n)
                              a.rt.axes_same, a.rt.axes_flipped, a.rt.axes_turned,
                              a.rt.turned_detail.empty() ? "" : " >20d:", a.rt.turned_detail.c_str());
     if (a.clip->version >= 3 && len > 0 && len < static_cast<int>(sizeof(buf))) {
-        std::snprintf(buf + len, sizeof(buf) - len, ", fa_tw=(%+.1fd,%+.1fd)",
-                      a.rt.arm_fa_rest_twist[0] * 57.29578f, a.rt.arm_fa_rest_twist[1] * 57.29578f);
+        std::snprintf(buf + len, sizeof(buf) - len, ", fa_tw=(%+.1fd,%+.1fd), fingers %d, v%u rest %d palm %d",
+                      a.rt.arm_fa_rest_twist[0] * 57.29578f, a.rt.arm_fa_rest_twist[1] * 57.29578f, a.rt.finger_fixed,
+                      a.clip->version, a.rt.rest_turned, a.rt.rest_palm);
     }
     a.note = buf;
     return true;
@@ -1501,6 +1602,7 @@ bool prepare_from_cached(Active& a, const Active& old)
     for (int& b : a.skel.entry_bone)
         if (b >= n)
             b = -1;
+    a.rt.keep_game_palm = g.finger_game_palm.load(std::memory_order_relaxed);
     if (!a.rt.prepare(*a.clip, a.skel)) {
         a.note = a.rt.note;
         return false;
@@ -1509,7 +1611,7 @@ bool prepare_from_cached(Active& a, const Active& old)
     a.live_lpos = old.live_lpos;
     a.chosen_pos = old.chosen_pos;
     a.live_legs_complete = old.live_legs_complete;
-    a.rt.configure_grounding(*a.clip, a.skel, a.chosen_pos, a.live_lrot, a.live_lpos, a.live_legs_complete);
+    a.rt.configure_grounding(*a.clip, a.skel, a.chosen_pos, a.live_lrot, a.live_lpos, a.live_legs_complete, !a.fixed_facing);
     a.arm_helpers = old.arm_helpers;
     a.bind_scale = old.bind_scale;
     a.hlp_cached_records = old.hlp_cached_records;
@@ -1530,8 +1632,9 @@ bool prepare_from_cached(Active& a, const Active& old)
                              a.rt.axes_same, a.rt.axes_flipped, a.rt.axes_turned,
                              a.rt.turned_detail.empty() ? "" : " >20d:", a.rt.turned_detail.c_str());
     if (a.clip->version >= 3 && len > 0 && len < static_cast<int>(sizeof(buf)))
-        std::snprintf(buf + len, sizeof(buf) - len, ", fa_tw=(%+.1fd,%+.1fd)",
-                      a.rt.arm_fa_rest_twist[0] * 57.29578f, a.rt.arm_fa_rest_twist[1] * 57.29578f);
+        std::snprintf(buf + len, sizeof(buf) - len, ", fa_tw=(%+.1fd,%+.1fd), fingers %d, v%u rest %d palm %d",
+                      a.rt.arm_fa_rest_twist[0] * 57.29578f, a.rt.arm_fa_rest_twist[1] * 57.29578f, a.rt.finger_fixed,
+                      a.clip->version, a.rt.rest_turned, a.rt.rest_palm);
     a.note = buf;
     return true;
 }
@@ -1553,6 +1656,7 @@ float compute_weight(const Active& a, double now)
 {
     const float elapsed = static_cast<float>(now - a.t_created);
     float w = std::fmin(1.0f, std::fmax(0.0f, elapsed) / a.blend_in);
+    w = w * w * (3.0f - 2.0f * w); // 1.0.56: eased in and out (a linear ramp starts and ends with a visible kink)
     const double ts = a.t_stop.load(std::memory_order_acquire);
     if (ts > 0)
         w *= std::fmin(1.0f, std::fmax(0.0f, 1.0f - static_cast<float>(now - ts) / kBlendOut));
@@ -1570,12 +1674,23 @@ void bump_pass_counter(Active& a, PassKind pass)
 }
 
 // [arms] in <game>/plugins/vi-emotes-pose.ini. Missing file/keys = v1.2.1 defaults (v1.1.1 arm look,
-// runaway-helper guard on). Re-read on every player `play`, so edits apply on the next emote.
+// Re-read on player `play` only when vi-emotes-pose.ini mtime actually changed (zero disk I/O stutter).
 void load_arm_config()
 {
     if (g.ini_path.empty())
         return;
     const wchar_t* f = g.ini_path.c_str();
+    static bool s_loaded = false;
+    static uint64_t s_last_mtime = 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    uint64_t mtime = 0;
+    if (GetFileAttributesExW(f, GetFileExInfoStandard, &fad)) {
+        mtime = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
+    }
+    if (s_loaded && mtime == s_last_mtime)
+        return;
+    s_loaded = true;
+    s_last_mtime = mtime;
     auto get_f = [&](const wchar_t* key, float def, float lo, float hi) {
         wchar_t buf[64]{};
         GetPrivateProfileStringW(L"arms", key, L"", buf, 64, f);
@@ -1589,14 +1704,18 @@ void load_arm_config()
     const int mode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"arms", L"helper_reset", 1, f)), 0, 2);
     const float mdeg = get_f(L"helper_max_deg", 75.0f, 10.0f, 180.0f);
     const float mmm = get_f(L"helper_max_mm", 80.0f, 5.0f, 500.0f);
+    const bool ldiff = GetPrivateProfileIntW(L"debug", L"loop_diff", 0, f) != 0;
+    const bool palm = GetPrivateProfileIntW(L"fingers", L"game_palm", 1, f) != 0;
+    g.finger_game_palm.store(palm, std::memory_order_relaxed);
     g.arm_elbow_hinge.store(hinge, std::memory_order_relaxed);
     g.arm_clav_clamp.store(clamp, std::memory_order_relaxed);
     g.arm_helper_mode.store(mode, std::memory_order_relaxed);
     g.arm_helper_max_deg.store(mdeg, std::memory_order_relaxed);
     g.arm_helper_max_mm.store(mmm, std::memory_order_relaxed);
-    char buf[160];
-    std::snprintf(buf, sizeof(buf), "elbow_hinge=%d clavicle_clamp=%d helper_reset=%d (%s) max=%.0fd/%.0fmm",
-                  hinge ? 1 : 0, clamp ? 1 : 0, mode, mode == 0 ? "live" : (mode == 1 ? "guard" : "full"), mdeg, mmm);
+    g.diag_loop_diff.store(ldiff, std::memory_order_relaxed);
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), "elbow_hinge=%d clavicle_clamp=%d helper_reset=%d (%s) max=%.0fd/%.0fmm, fingers game_palm=%d",
+                  hinge ? 1 : 0, clamp ? 1 : 0, mode, mode == 0 ? "live" : (mode == 1 ? "guard" : "full"), mdeg, mmm, palm ? 1 : 0);
     if (g.arm_cfg_logged != buf) {
         g.arm_cfg_logged = buf;
         plog(VISE_LOG_INFO, "vi-emotes-pose: arms: %s", buf);
@@ -1618,12 +1737,15 @@ void reset_arm_helpers(Active& a, float* frame, const uint8_t* records, int rec_
     float fw = 0.0f;
     if (guard) {
         const double now = anim_now_s();
-        if (compute_weight(a, now) < 0.999f) {
+        const bool stopping = a.t_stop.load(std::memory_order_relaxed) > 0.0;
+        if (!stopping && compute_weight(a, now) < 0.999f) {
             a.hlp_live_t = -1.0;
             fw = 1.0f;
-        } else {
-            if (a.hlp_live_t < 0.0)
+        } else if (a.hlp_live_t < 0.0) {
+            if (!stopping)
                 a.hlp_live_t = now;
+            fw = 1.0f;
+        } else {
             const float u = std::fmin(1.0f, std::fmax(0.0f, static_cast<float>(now - a.hlp_live_t) / kHelperFadeIn));
             fw = 1.0f - u * u * (3.0f - 2.0f * u);
         }
@@ -1734,7 +1856,8 @@ void reset_arm_helpers(Active& a, float* frame, const uint8_t* records, int rec_
 }
 
 void apply(Active& a, float* frame, uint8_t* records, int rec_count, size_t frame_bytes, PassKind pass, double now,
-           int* out_marker_idx, uint32_t out_marker_bits[4], float weight_override = -1.0f, float hlp_w_override = -1.0f)
+           int* out_marker_idx, uint32_t out_marker_bits[4], float weight_override = -1.0f, float hlp_w_override = -1.0f,
+           const HandIKTarget* hand_ik = nullptr)
 {
     std::unique_lock lock(a.mtx);
     if ((pass == kPassPose || pass == kPassFastPose) && a.prep.load(std::memory_order_relaxed) == 0)
@@ -1848,7 +1971,7 @@ void apply(Active& a, float* frame, uint8_t* records, int rec_count, size_t fram
     a.rt.use_elbow_hinge = g.arm_elbow_hinge.load(std::memory_order_relaxed);
     a.rt.use_clavicle_clamp = g.arm_clav_clamp.load(std::memory_order_relaxed);
     a.rt.evaluate(*a.clip, a.skel, static_cast<float>(std::fmax(0.0, a.anim_t)), a.rot, a.pos,
-                  &live_root_rot, a.writable.data(), a.fallback_lrot.data());
+                  &live_root_rot, a.writable.data(), a.fallback_lrot.data(), hand_ik);
 
     int written = 0;
     for (int i = 0; i < count; ++i) {
@@ -1962,10 +2085,10 @@ void apply(Active& a, float* frame, uint8_t* records, int rec_count, size_t fram
         }
     }
 
-    // Full 817-bone Loop-1 vs Loop-N diff on slot 0 (kPassPose, right before eval_pose skins the frame).
-    // Pinpoints the exact bone(s) in `frame` that drift between Loop 1 and Loop 2+, or proves
-    // `frame` is identical (meaning the bug is strictly post-eval_pose).
-    if (pass == kPassPose && a.clip && a.clip->loop && w >= 0.999f && a.t_stop.load(std::memory_order_relaxed) == 0.0 &&
+    // Optional 902-bone Loop-1 vs Loop-N diff on slot 0 (disabled by default to keep pose pass hitch-free;
+    // opt in via [debug] loop_diff=1 in vi-emotes-pose.ini).
+    if (g.diag_loop_diff.load(std::memory_order_relaxed) && pass == kPassPose && a.clip && a.clip->loop &&
+        w >= 0.999f && a.t_stop.load(std::memory_order_relaxed) == 0.0 &&
         g.slots[0].cur.load(std::memory_order_relaxed) == &a) {
         const double intro_d = static_cast<double>(a.clip->intro_duration());
         const double loop_d = (a.clip->frames > a.clip->loop_start && a.clip->fps > 0.0f)
@@ -2074,7 +2197,7 @@ void apply(Active& a, float* frame, uint8_t* records, int rec_count, size_t fram
 
 void apply_guarded(Active* a, void* state, float* frame, uint8_t* records, int rec_count, size_t frame_bytes,
                    PassKind pass, double now, int* out_marker_idx, uint32_t out_marker_bits[4],
-                   float weight_override = -1.0f, float hlp_w_override = -1.0f)
+                   float weight_override = -1.0f, float hlp_w_override = -1.0f, const HandIKTarget* hand_ik = nullptr)
 {
     if (!a || a->state != state || a->finished.load(std::memory_order_acquire))
         return;
@@ -2082,7 +2205,7 @@ void apply_guarded(Active* a, void* state, float* frame, uint8_t* records, int r
         return;
     a->in_use.fetch_add(1, std::memory_order_acq_rel);
     apply(*a, frame, records, rec_count, frame_bytes, pass, now, out_marker_idx, out_marker_bits,
-          weight_override, hlp_w_override);
+          weight_override, hlp_w_override, hand_ik);
     a->in_use.fetch_sub(1, std::memory_order_acq_rel);
 }
 
@@ -2142,6 +2265,31 @@ void apply_slot(Slot& sl, int slot_idx, void* state, float* frame, uint8_t* reco
         }
     }
 
+    HandIKTarget ik[2]{};
+    bool any_ik = false;
+    if (cur_ready && cur->t_stop.load(std::memory_order_acquire) == 0.0) {
+        for (int side = 0; side < 2; ++side) {
+            const double st = sl.hand_ik[side].stamp.load(std::memory_order_acquire);
+            float w_ik = sl.hand_ik[side].w.load(std::memory_order_relaxed);
+            if (w_ik > 1e-4f && st > 0.0) {
+                const double age = now - st;
+                if (age > 0.15) {
+                    const float fade = static_cast<float>(1.0 - (age - 0.15) / 0.25);
+                    w_ik = (fade > 0.0f) ? (w_ik * fade) : 0.0f;
+                }
+                if (w_ik > 1e-4f) {
+                    ik[side].delta_body = {
+                        sl.hand_ik[side].dx.load(std::memory_order_relaxed),
+                        sl.hand_ik[side].dy.load(std::memory_order_relaxed),
+                        sl.hand_ik[side].dz.load(std::memory_order_relaxed),
+                    };
+                    ik[side].weight = w_ik;
+                    any_ik = true;
+                }
+            }
+        }
+    }
+
     int marker_idx = -1;
     uint32_t marker_bits[4]{};
     if (cur_ready) {
@@ -2150,12 +2298,12 @@ void apply_slot(Slot& sl, int slot_idx, void* state, float* frame, uint8_t* reco
             // underlying idle stance (e.g. crossed arms) can never bleed through between emotes!
             const double pts = prev->t_stop.load(std::memory_order_acquire);
             const float prev_w = (pts <= 0.0 || pts >= now - 0.05) ? 1.0f : -1.0f;
-            apply_guarded(prev, state, frame, records, rec_count, frame_bytes, pass, now, &marker_idx, marker_bits, prev_w, 0.0f);
+            apply_guarded(prev, state, frame, records, rec_count, frame_bytes, pass, now, &marker_idx, marker_bits, prev_w, 0.0f, nullptr);
         }
-        apply_guarded(cur, state, frame, records, rec_count, frame_bytes, pass, now, &marker_idx, marker_bits, -1.0f, hlp_w);
+        apply_guarded(cur, state, frame, records, rec_count, frame_bytes, pass, now, &marker_idx, marker_bits, -1.0f, hlp_w, any_ik ? ik : nullptr);
     } else if (prev_alive) {
         // Never drop clothes/expressions back to idle for a frame while cur is preparing
-        apply_guarded(prev, state, frame, records, rec_count, frame_bytes, pass, now, &marker_idx, marker_bits, 1.0f, 1.0f);
+        apply_guarded(prev, state, frame, records, rec_count, frame_bytes, pass, now, &marker_idx, marker_bits, 1.0f, 1.0f, nullptr);
     } else {
         cur->job_skips.fetch_add(1, std::memory_order_relaxed);
     }
@@ -2339,21 +2487,92 @@ uint8_t on_expr_job(void* job)
     return ret;
 }
 
-// ---- mouse wheel hook (active only while the emote wheel is open) ------------------------------
+// ---- mouse wheel + cursor delta/click hook (active only while the emote wheel is open) --------
+// Raw mouse deltas are sniffed read-only from GetRawInputData / GetRawInputBuffer (never stealing
+// RegisterRawInputDevices from larp-znver5.exe or SDL3.dll), with WH_MOUSE_LL WM_MOUSEMOVE fallback.
+
+bool fg_is_self()
+{
+    DWORD fg_pid = 0;
+    const HWND fg = GetForegroundWindow();
+    if (fg)
+        GetWindowThreadProcessId(fg, &fg_pid);
+    return fg_pid == g.self_pid;
+}
+
+inline void sniff_raw_mouse_entry(RAWINPUT* ri, uint32_t src_bit, bool consume)
+{
+    if (!ri || ri->header.dwType != RIM_TYPEMOUSE)
+        return;
+    if ((ri->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+        const LONG dx = ri->data.mouse.lLastX;
+        const LONG dy = ri->data.mouse.lLastY;
+        if (dx != 0 || dy != 0) {
+            g.mouse_last_raw_ms.store(GetTickCount64(), std::memory_order_relaxed);
+            g.mouse_src_mask.fetch_or(src_bit, std::memory_order_relaxed);
+            if (dx != 0)
+                g.mouse_dx.fetch_add(dx, std::memory_order_relaxed);
+            if (dy != 0)
+                g.mouse_dy.fetch_add(dy, std::memory_order_relaxed);
+        }
+        if (consume) {
+            // Lock camera look while the emote wheel is open (game sees zero raw mouse movement)
+            ri->data.mouse.lLastX = 0;
+            ri->data.mouse.lLastY = 0;
+        }
+    }
+    if (consume) {
+        // Also strip raw mouse down clicks & wheel so LMB/RMB/scroll never shoot/aim/switch weapons
+        // (keep button-UP flags intact so nothing ever gets stuck held).
+        ri->data.mouse.usButtonFlags &= ~(RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_WHEEL);
+    }
+}
 
 LRESULT CALLBACK low_level_mouse_proc(int code, WPARAM wParam, LPARAM lParam)
 {
-    if (code >= 0 && wParam == WM_MOUSEWHEEL && g.wheel_open.load(std::memory_order_relaxed)) {
-        DWORD fg_pid = 0;
-        const HWND fg = GetForegroundWindow();
-        if (fg)
-            GetWindowThreadProcessId(fg, &fg_pid);
-        if (fg_pid == g.self_pid) {
-            const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
-            const int16_t delta = static_cast<int16_t>(HIWORD(ms->mouseData));
-            if (delta != 0) {
-                g.wheel_accum.fetch_add(delta, std::memory_order_acq_rel);
-                return 1; // consume so scrolling emote pages does not switch weapons
+    static POINT last_ll_pt{};
+    static bool has_ll_pt = false;
+    if (code >= 0) {
+        if (wParam == WM_LBUTTONUP && g.swallowed_lmb.exchange(false, std::memory_order_acq_rel))
+            return 1;
+        if (wParam == WM_RBUTTONUP && g.swallowed_rmb.exchange(false, std::memory_order_acq_rel))
+            return 1;
+        if (!g.wheel_open.load(std::memory_order_relaxed)) {
+            has_ll_pt = false;
+        } else if (fg_is_self()) {
+            if (wParam == WM_MOUSEMOVE) {
+                const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+                if (g.ll_need_reset.exchange(false, std::memory_order_acq_rel) || !has_ll_pt) {
+                    last_ll_pt = ms->pt;
+                    has_ll_pt = true;
+                } else {
+                    const LONG dx = ms->pt.x - last_ll_pt.x;
+                    const LONG dy = ms->pt.y - last_ll_pt.y;
+                    last_ll_pt = ms->pt;
+                    const uint64_t raw_age = GetTickCount64() - g.mouse_last_raw_ms.load(std::memory_order_relaxed);
+                    if (raw_age > 120u && (dx != 0 || dy != 0) && std::abs(dx) < 500 && std::abs(dy) < 500) {
+                        g.mouse_src_mask.fetch_or(4u, std::memory_order_relaxed);
+                        if (dx != 0)
+                            g.mouse_dx.fetch_add(dx, std::memory_order_relaxed);
+                        if (dy != 0)
+                            g.mouse_dy.fetch_add(dy, std::memory_order_relaxed);
+                    }
+                }
+            } else if (wParam == WM_MOUSEWHEEL) {
+                const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+                const int16_t delta = static_cast<int16_t>(HIWORD(ms->mouseData));
+                if (delta != 0) {
+                    g.wheel_accum.fetch_add(delta, std::memory_order_acq_rel);
+                    return 1; // consume so scrolling emote pages does not switch weapons
+                }
+            } else if (wParam == WM_LBUTTONDOWN) {
+                g.mouse_lmb.store(1, std::memory_order_release);
+                g.swallowed_lmb.store(true, std::memory_order_release);
+                return 1; // consume so clicking an emote never punches/shoots
+            } else if (wParam == WM_RBUTTONDOWN) {
+                g.mouse_rmb.store(1, std::memory_order_release);
+                g.swallowed_rmb.store(true, std::memory_order_release);
+                return 1; // consume so right-click cancel never aims
             }
         }
     }
@@ -2419,8 +2638,20 @@ void retire(Active* a)
     g.retired.push_back(a);
 }
 
+void clear_hand_ik(Slot& sl)
+{
+    for (int side = 0; side < 2; ++side) {
+        sl.hand_ik[side].dx.store(0.0f, std::memory_order_relaxed);
+        sl.hand_ik[side].dy.store(0.0f, std::memory_order_relaxed);
+        sl.hand_ik[side].dz.store(0.0f, std::memory_order_relaxed);
+        sl.hand_ik[side].w.store(0.0f, std::memory_order_relaxed);
+        sl.hand_ik[side].stamp.store(0.0, std::memory_order_release);
+    }
+}
+
 void retire_slot(Slot& sl)
 {
+    clear_hand_ik(sl);
     {
         std::unique_lock lock(sl.frame_mtx);
         sl.last_frame = nullptr;
@@ -2432,7 +2663,9 @@ void retire_slot(Slot& sl)
 
 void free_retired()
 {
-    const double now = anim_now_s();
+    // Both retire() (a->retired_at) and get_clip()/preloader (g.clip_used) record wall-clock now_s().
+    // Using now_s() here avoids leaking retired Active objects across long game pauses.
+    const double now = now_s();
     for (size_t i = 0; i < g.retired.size();) {
         Active* a = g.retired[i];
         if (now - a->retired_at > kFreeAfter && a->in_use.load(std::memory_order_acquire) == 0) {
@@ -2443,13 +2676,18 @@ void free_retired()
             ++i;
         }
     }
-    // Keep up to 64 clips cached in RAM (~25 MB) so revisiting emotes never stutters on disk I/O
-    for (auto it = g.clips.begin(); it != g.clips.end();) {
-        if (g.clips.size() > 64 && now - g.clip_used[it->first] > 300.0) {
-            g.clip_used.erase(it->first);
-            it = g.clips.erase(it);
-        } else {
-            ++it;
+    // Keep up to 384 clips cached in RAM (~45 MB covers the entire library) so emote switches never stall on disk I/O
+    {
+        std::lock_guard lk(g.clips_mtx);
+        if (g.clips.size() > 384) {
+            for (auto it = g.clips.begin(); it != g.clips.end();) {
+                if (g.clips.size() > 384 && now - g.clip_used[it->first] > 300.0) {
+                    g.clip_used.erase(it->first);
+                    it = g.clips.erase(it);
+                } else {
+                    ++it;
+                }
+            }
         }
     }
 }
@@ -2485,24 +2723,89 @@ float match_to_dance(const std::wstring& wav_path, WavData& intro, WavData& loop
 
 std::shared_ptr<const Clip> get_clip(const std::string& name, std::string& err)
 {
-    g.clip_used[name] = now_s();
-    if (auto it = g.clips.find(name); it != g.clips.end())
-        return it->second;
+    const double t = now_s();
+    {
+        std::lock_guard lk(g.clips_mtx);
+        if (auto it = g.clips.find(name); it != g.clips.end()) {
+            g.clip_used[name] = t;
+            return it->second;
+        }
+    }
+    // Disk I/O + decode run completely outside g.clips_mtx
     auto c = std::make_shared<Clip>();
     for (const std::wstring& dir : g.poses_dirs) {
         const std::wstring path = dir + std::wstring(name.begin(), name.end()) + L".vian";
         err.clear();
         if (c->load(path.c_str(), err)) {
             if (name.compare(0, 3, "fn_") == 0)
-                loopfix::FixClip(*c);
-            g.clips[name] = c;
-            return c;
+                loopfix::FixClip(*c); // before it is shared: other threads only ever see the fixed clip
+            std::lock_guard lk(g.clips_mtx);
+            auto [it, inserted] = g.clips.emplace(name, c);
+            g.clip_used[name] = t;
+            return it->second;
         }
         if (err != "file not found")
             return nullptr;
         *c = Clip{};
     }
     return nullptr;
+}
+
+DWORD WINAPI clip_preloader_proc(LPVOID)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    int loaded = 0;
+    for (const std::wstring& dir : g.poses_dirs) {
+        if (g.preload_stop.load(std::memory_order_acquire))
+            break;
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((dir + L"*.vian").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE)
+            continue;
+        do {
+            if (g.preload_stop.load(std::memory_order_acquire))
+                break;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                continue;
+            const std::wstring wname(fd.cFileName);
+            if (wname.size() <= 5)
+                continue;
+            std::string name;
+            name.reserve(wname.size() - 5);
+            bool ascii_ok = true;
+            for (size_t i = 0; i + 5 < wname.size(); ++i) {
+                if (wname[i] > 127) {
+                    ascii_ok = false;
+                    break;
+                }
+                name.push_back(static_cast<char>(wname[i]));
+            }
+            if (!ascii_ok || name.empty())
+                continue;
+            bool exists = false;
+            {
+                std::lock_guard lk(g.clips_mtx);
+                exists = (g.clips.find(name) != g.clips.end());
+            }
+            if (exists)
+                continue;
+            auto c = std::make_shared<Clip>();
+            std::string err;
+            const std::wstring full = dir + wname;
+            if (c->load(full.c_str(), err)) {
+                std::lock_guard lk(g.clips_mtx);
+                if (g.clips.emplace(name, c).second) {
+                    g.clip_used[name] = now_s();
+                    ++loaded;
+                }
+            }
+            Sleep(1);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (!g.preload_stop.load(std::memory_order_acquire))
+        g.preload_done_cnt.store(loaded, std::memory_order_release);
+    return 0;
 }
 
 bool parse_handle(const std::string& hex, uint8_t out[16])
@@ -2531,7 +2834,8 @@ Slot* slot_of(const uint8_t handle[16])
     return nullptr;
 }
 
-void play(const std::string& clip_name, const std::string& hex, bool from_loop, bool sync, bool keep_phase, bool is_player)
+void play(const std::string& clip_name, const std::string& hex, bool from_loop, bool sync, bool keep_phase, bool is_player,
+          const std::string& sync_clip = {}, bool fixed_facing = false, float blend_s = 0.0f)
 {
     for (char c : clip_name)
         if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
@@ -2594,6 +2898,7 @@ void play(const std::string& clip_name, const std::string& hex, bool from_loop, 
     a->clip_ref = clip;
     a->clip = clip.get();
     a->clip_name = clip_name;
+    a->fixed_facing = fixed_facing;
     std::memcpy(a->handle, handle, 16);
     a->ped = ped;
     a->state = state;
@@ -2616,33 +2921,50 @@ void play(const std::string& clip_name, const std::string& hex, bool from_loop, 
     const double now = anim_now_s();
     a->t_created = now;
     a->t_start = now - (from_loop ? clip->intro_duration() : 0.0);
+    a->t_origin = a->t_start;
     Active* old = sl->cur.load(std::memory_order_acquire);
     if (keep_phase && old && old->clip) {
-        const double old_elapsed = std::fmax(0.0, now - old->t_start);
-        const double old_intro = old->clip->intro_duration();
-        const double old_loop = (old->clip->frames > old->clip->loop_start && old->clip->fps > 0.0f)
-                                    ? static_cast<double>(old->clip->frames - old->clip->loop_start) / old->clip->fps
-                                    : 0.0;
-        double phase = 0.0;
-        if (old_loop > 1e-4)
-            phase = (old_elapsed >= old_intro) ? std::fmod(old_elapsed - old_intro, old_loop) : std::fmod(old_elapsed, old_loop);
+        // 1.0.59: the emote's timeline is (origin, origin_intro). A _move clip is the stand clip's loop with
+        // the intro cut off (move frame 0 = stand frame loop_start), so the phase is carried in LOOP time:
+        // phase = elapsed - origin_intro. 1.0.58 took elapsed - new_intro, which put stand -> walk of every
+        // moving emote with an intro off by the whole intro (Peko Rap 2.37 s: the 0.6 s blend between two
+        // unrelated poses = the jerks); walk -> stand was right only because origin_intro = new_intro there.
+        const double origin = (old->t_origin > 0.0) ? old->t_origin : old->t_start;
+        const double oi = (old->origin_intro >= 0.0) ? old->origin_intro : old->clip->intro_duration();
+        a->t_origin = origin;
+        a->origin_intro = oi;
+        const double elapsed = std::fmax(0.0, now - origin);
         const double new_intro = clip->intro_duration();
         const double new_loop = (clip->frames > clip->loop_start && clip->fps > 0.0f)
                                     ? static_cast<double>(clip->frames - clip->loop_start) / clip->fps
                                     : 0.0;
-        if (new_loop > 1e-4)
-            phase = std::fmod(phase, new_loop);
-        a->t_start = now - (new_intro + phase);
+        if (elapsed < oi) {
+            if (std::fabs(new_intro - oi) < 1e-3) {
+                a->t_start = origin; // same layout: go on with the intro
+            } else {
+                // still in the intro and the new clip has none (walking during the intro): the loop starts
+                // now, and the timeline is re-anchored so the switch back lands on the same beat
+                a->t_start = now - new_intro;
+                a->t_origin = now - oi;
+            }
+        } else {
+            const double phase = (new_loop > 1e-4) ? std::fmod(elapsed - oi, new_loop) : 0.0;
+            a->t_start = now - (new_intro + phase);
+        }
     } else if (sync) {
-        // Same timing as another ped already doing this clip (or its _move variant if the player is walking)
-        const std::string move_name = clip_name + "_move";
+        // Same timing as another ped already doing this clip (or its _move variant if the player is walking).
+        // Group emotes: a partner role (its own clip) takes the timing of the leader's clip, sync_clip.
+        const std::string& match_name = sync_clip.empty() ? clip_name : sync_clip;
+        const std::string move_name = match_name + "_move";
         Active* move_match = nullptr;
         for (Slot& s2 : g.slots) {
             Active* o = s2.cur.load(std::memory_order_acquire);
             if (!o || o == a || o->t_stop.load() != 0)
                 continue;
-            if (o->clip_name == clip_name) {
+            if (o->clip_name == match_name) {
                 a->t_start = o->t_start;
+                a->t_origin = (o->t_origin > 0.0) ? o->t_origin : o->t_start;
+                a->origin_intro = (o->origin_intro >= 0.0) ? o->origin_intro : o->clip->intro_duration();
                 move_match = nullptr;
                 break;
             }
@@ -2651,11 +2973,20 @@ void play(const std::string& clip_name, const std::string& hex, bool from_loop, 
         }
         if (move_match && move_match->clip) {
             const double m_elapsed = std::fmax(0.0, now - move_match->t_start);
+            const double m_intro = move_match->clip->intro_duration();
             const double m_loop = (move_match->clip->frames > move_match->clip->loop_start && move_match->clip->fps > 0.0f)
                                       ? static_cast<double>(move_match->clip->frames - move_match->clip->loop_start) / move_match->clip->fps
                                       : 0.0;
-            const double phase = (m_loop > 1e-4) ? std::fmod(m_elapsed, m_loop) : 0.0;
+            double phase = 0.0;
+            if (m_loop > 1e-4)
+                phase = (m_elapsed >= m_intro) ? std::fmod(m_elapsed - m_intro, m_loop) : std::fmod(m_elapsed, m_loop);
+            const double clip_loop = (clip->frames > clip->loop_start && clip->fps > 0.0f)
+                                         ? static_cast<double>(clip->frames - clip->loop_start) / clip->fps
+                                         : 0.0;
+            if (clip_loop > 1e-4)
+                phase = std::fmod(phase, clip_loop);
             a->t_start = now - (clip->intro_duration() + phase);
+            a->t_origin = a->t_start;
         }
     }
     if (old) {
@@ -2666,11 +2997,13 @@ void play(const std::string& clip_name, const std::string& hex, bool from_loop, 
             if (prepare_from_cached(*a, *old))
                 a->prep.store(1, std::memory_order_release);
         }
-        // blend from the clip the ped is doing now
-        a->blend_in = kBlendSwitch;
+        // blend from the clip the ped is doing now (1.0.56: the script may ask a longer one, e.g. the 0.6 s
+        // walk <-> stand switch of moving emotes)
+        const float bl = (blend_s > 0.0f) ? std::fmax(0.05f, std::fmin(1.5f, blend_s)) : kBlendSwitch;
+        a->blend_in = bl;
         // the old clip stays at full weight while the new one blends in over it, then fades
         if (old->t_stop.load() == 0)
-            old->t_stop.store(now + kBlendSwitch, std::memory_order_release);
+            old->t_stop.store(now + bl, std::memory_order_release);
     }
     const int index = static_cast<int>(sl - g.slots);
     Active* replaced_prev = nullptr;
@@ -2680,6 +3013,7 @@ void play(const std::string& clip_name, const std::string& hex, bool from_loop, 
             replaced_prev = sl->prev.exchange(old, std::memory_order_acq_rel);
         sl->last_frame = nullptr;
         sl->last_ch_idx = -1;
+        clear_hand_ik(*sl);
         sl->cur.store(a, std::memory_order_release);
     }
     if (replaced_prev)
@@ -2693,6 +3027,7 @@ void play(const std::string& clip_name, const std::string& hex, bool from_loop, 
 
 void stop_slot(Slot& sl)
 {
+    clear_hand_ik(sl);
     Active* a = sl.cur.load(std::memory_order_acquire);
     if (a && a->t_stop.load() == 0) {
         a->t_stop.store(anim_now_s(), std::memory_order_release);
@@ -2700,12 +3035,23 @@ void stop_slot(Slot& sl)
     }
 }
 
+void install_input_gate_hooks();
+void ensure_input_gate_hooks_installed();
+void poll_input_gate_hooks(double dt);
+void sync_gate_active_byte();
+void reset_pad_bridge_sync();
+void poll_pad_bridge(double dt);
+void shutdown_pad_bridge();
+
 void VISE_CALL on_event(void*, vise_str_view_t, vise_str_view_t payload)
 {
     const std::string_view json(payload.data ? payload.data : "", payload.len);
     const std::string cmd = json_str(json, "cmd");
     if (cmd == "hello") {
-        status(R"({"cmd":"ready","version":"1.0.23","music":"1"})");
+        status(std::string(R"({"cmd":"ready","version":"1.0.59","music":"1","shop":")") +
+               (g.last_reported_shop ? "1" : "0") + R"(","in_shop":")" +
+               (g.last_reported_in_shop ? "1" : "0") + R"("})");
+        reset_pad_bridge_sync();
         return;
     }
     if (cmd == "pause") {
@@ -2790,17 +3136,16 @@ void VISE_CALL on_event(void*, vise_str_view_t, vise_str_view_t payload)
         // Deduplicate pointers (closest grid hits first) and convert live peds to script handles.
         // Return up to 768 handles so driving peds in g_EntityPools never crowd out on-foot NPCs.
         constexpr int kMaxScanHandles = 768;
-        std::vector<void*> seen;
-        seen.reserve(ordered.size());
+        std::unordered_set<void*> seen;
+        seen.reserve(ordered.size() * 2u + 16u);
         std::vector<uint8_t> handles;
         handles.reserve(static_cast<size_t>(kMaxScanHandles) * 16u);
         int total = 0;
         for (void* p : ordered) {
             if (!p || p == player_ped)
                 continue;
-            if (std::find(seen.begin(), seen.end(), p) != seen.end())
+            if (!seen.insert(p).second)
                 continue;
-            seen.push_back(p);
             uint8_t h[16];
             if (seh_entity_to_handle(g.entity_to_handle, p, h) && seh_handle_to_entity(g.handle_to_entity, h) == p) {
                 handles.insert(handles.end(), h, h + 16);
@@ -2835,8 +3180,31 @@ void VISE_CALL on_event(void*, vise_str_view_t, vise_str_view_t payload)
     }
     if (cmd == "wheel") {
         const bool open = json_str(json, "open") == "1";
-        g.wheel_open.store(open, std::memory_order_release);
+        if (open) {
+            ensure_input_gate_hooks_installed();
+            g.wheel_hold.store(true, std::memory_order_release);
+            g.wheel_open.store(true, std::memory_order_release);
+        } else {
+            const bool hold = json_str(json, "hold") == "1";
+            g.wheel_open.store(false, std::memory_order_release);
+            g.wheel_hold.store(hold, std::memory_order_release);
+            g.wheel_lock_until_ms.store(GetTickCount64() + 350u, std::memory_order_release);
+        }
+        sync_gate_active_byte();
         g.wheel_accum.store(0, std::memory_order_relaxed);
+        g.mouse_dx.store(0, std::memory_order_relaxed);
+        g.mouse_dy.store(0, std::memory_order_relaxed);
+        g.mouse_lmb.store(0, std::memory_order_relaxed);
+        g.mouse_rmb.store(0, std::memory_order_relaxed);
+        g.ll_need_reset.store(true, std::memory_order_release);
+        return;
+    }
+    if (cmd == "wheel_lock") {
+        const bool hold = json_str(json, "hold") == "1";
+        g.wheel_hold.store(hold, std::memory_order_release);
+        if (!hold)
+            g.wheel_lock_until_ms.store(GetTickCount64() + 200u, std::memory_order_release);
+        sync_gate_active_byte();
         return;
     }
     if (cmd == "rate") {
@@ -2854,6 +3222,161 @@ void VISE_CALL on_event(void*, vise_str_view_t, vise_str_view_t payload)
         }
         return;
     }
+    if (cmd == "hand_ik") {
+        const std::string hex = json_str(json, "ped");
+        const std::string side_s = json_str(json, "side");
+        uint8_t handle[16];
+        if (!hex.empty() && parse_handle(hex, handle)) {
+            if (Slot* sl = slot_of(handle)) {
+                const std::string xs = json_str(json, "dx");
+                const std::string ys = json_str(json, "dy");
+                const std::string zs = json_str(json, "dz");
+                const std::string ws = json_str(json, "w");
+                const float dx = xs.empty() ? 0.0f : std::strtof(xs.c_str(), nullptr);
+                const float dy = ys.empty() ? 0.0f : std::strtof(ys.c_str(), nullptr);
+                const float dz = zs.empty() ? 0.0f : std::strtof(zs.c_str(), nullptr);
+                const float wv = ws.empty() ? 0.0f : std::strtof(ws.c_str(), nullptr);
+                const double ts = anim_now_s();
+                auto set_side = [&](int sidx) {
+                    HandIKSlot& ik = sl->hand_ik[sidx];
+                    if (dx == dx && dy == dy && dz == dz && wv == wv) {
+                        ik.dx.store(std::fmax(-0.38f, std::fmin(0.38f, dx)), std::memory_order_relaxed);
+                        ik.dy.store(std::fmax(-0.38f, std::fmin(0.38f, dy)), std::memory_order_relaxed);
+                        ik.dz.store(std::fmax(-0.38f, std::fmin(0.38f, dz)), std::memory_order_relaxed);
+                        ik.w.store(std::fmax(0.0f, std::fmin(1.0f, wv)), std::memory_order_relaxed);
+                        ik.stamp.store(ts, std::memory_order_release);
+                    }
+                };
+                if (side_s == "L" || side_s == "l") {
+                    set_side(0);
+                } else if (side_s == "R" || side_s == "r") {
+                    set_side(1);
+                } else {
+                    set_side(0);
+                    set_side(1);
+                }
+            }
+        }
+        return;
+    }
+    if (cmd == "preload") {
+        // Background clip_preloader_proc already caches every .vian file off-thread with zero tick hitch;
+        // simply touch timestamps for already-cached names without blocking on synchronous disk I/O.
+        const std::string list = json_str(json, "clips");
+        if (list.empty())
+            return;
+        const double t = now_s();
+        std::lock_guard lk(g.clips_mtx);
+        size_t pos = 0;
+        while (pos < list.size()) {
+            const size_t comma = list.find(',', pos);
+            const std::string name = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+            if (!name.empty() && g.clips.find(name) != g.clips.end())
+                g.clip_used[name] = t;
+            if (comma == std::string::npos)
+                break;
+            pos = comma + 1;
+        }
+        return;
+    }
+    if (cmd == "probe_contact") {
+        const std::string req = json_str(json, "req");
+        const std::string hex_a = json_str(json, "ped_a");
+        const std::string hex_b = json_str(json, "ped_b");
+        const std::string bone_a = json_str(json, "bone_a");
+        const std::string bone_b = json_str(json, "bone_b");
+        const std::string ts = json_str(json, "t");
+        const std::string t0s = json_str(json, "t0");
+        const std::string t1s = json_str(json, "t1");
+        const std::string ns = json_str(json, "n");
+        uint8_t ha[16], hb[16];
+        if (req.empty() || !parse_handle(hex_a, ha) || !parse_handle(hex_b, hb) || bone_a.empty() || bone_b.empty())
+            return;
+        const float t_single = ts.empty() ? 0.0f : std::strtof(ts.c_str(), nullptr);
+        const float t0 = t0s.empty() ? t_single : std::strtof(t0s.c_str(), nullptr);
+        const float t1 = t1s.empty() ? t0 : std::strtof(t1s.c_str(), nullptr);
+        const int n_req = ns.empty() ? 1 : std::clamp(static_cast<int>(std::strtol(ns.c_str(), nullptr, 10)), 1, 8);
+        Slot* sa = slot_of(ha);
+        Slot* sb = slot_of(hb);
+        Active* aa = sa ? sa->cur.load(std::memory_order_acquire) : nullptr;
+        Active* ab = sb ? sb->cur.load(std::memory_order_acquire) : nullptr;
+        if (!aa || !ab || !aa->clip || !ab->clip ||
+            aa->prep.load(std::memory_order_acquire) != 1 || ab->prep.load(std::memory_order_acquire) != 1) {
+            status(std::string(R"({"cmd":"probe_result","req":")") + req + R"(","ready":"0"})");
+            return;
+        }
+        auto side_of = [](const std::string& bn) -> int {
+            if (bn.find("_L_") != std::string::npos)
+                return 0;
+            if (bn.find("_R_") != std::string::npos)
+                return 1;
+            return -1;
+        };
+        const int side_a = side_of(bone_a);
+        const int side_b = side_of(bone_b);
+        void* pa = seh_handle_to_entity(g.handle_to_entity, ha);
+        void* pb = seh_handle_to_entity(g.handle_to_entity, hb);
+        const int idx_a = pa ? seh_bone_index(g.bone_index, pa, joaat(bone_a.c_str())) : -1;
+        const int idx_b = pb ? seh_bone_index(g.bone_index, pb, joaat(bone_b.c_str())) : -1;
+        if (idx_a < 0 || idx_b < 0) {
+            status(std::string(R"({"cmd":"probe_result","req":")") + req + R"(","ready":"0","err":"bone"})");
+            return;
+        }
+        float rmin_a = 0.0f, rmax_a = 0.0f, rmin_b = 0.0f, rmax_b = 0.0f;
+        bool reach_a = false, reach_b = false;
+        int skel_a = 0, skel_b = 0;
+        std::string pts;
+        pts.reserve(static_cast<size_t>(n_req) * 192);
+        V3 first_a{}, first_b{};
+        for (int k = 0; k < n_req; ++k) {
+            const float u = (n_req > 1) ? (static_cast<float>(k) / static_cast<float>(n_req - 1)) : 0.0f;
+            const float tk = t0 + (t1 - t0) * u;
+            V3 pos_a{}, pos_b{}, sh_a{}, sh_b{}, wr_a{}, wr_b{};
+            bool ok_a = false, ok_b = false;
+            {
+                std::unique_lock lk(aa->mtx);
+                if (k == 0) {
+                    skel_a = aa->rt.bones;
+                    reach_a = aa->rt.probe_arm_reach(aa->skel, side_a, rmin_a, rmax_a);
+                }
+                ok_a = aa->rt.probe_bone_pos(*aa->clip, aa->skel, idx_a, tk, pos_a, side_a, &sh_a, &wr_a);
+            }
+            {
+                std::unique_lock lk(ab->mtx);
+                if (k == 0) {
+                    skel_b = ab->rt.bones;
+                    reach_b = ab->rt.probe_arm_reach(ab->skel, side_b, rmin_b, rmax_b);
+                }
+                ok_b = ab->rt.probe_bone_pos(*ab->clip, ab->skel, idx_b, tk, pos_b, side_b, &sh_b, &wr_b);
+            }
+            if (!ok_a || !ok_b) {
+                status(std::string(R"({"cmd":"probe_result","req":")") + req + R"(","ready":"0","err":"bone"})");
+                return;
+            }
+            if (k == 0) {
+                first_a = pos_a;
+                first_b = pos_b;
+            } else {
+                pts.push_back(';');
+            }
+            char item[240];
+            std::snprintf(item, sizeof(item),
+                          "%.3f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f",
+                          tk, pos_a.x, pos_a.y, pos_a.z, pos_b.x, pos_b.y, pos_b.z,
+                          sh_a.x, sh_a.y, sh_a.z, sh_b.x, sh_b.y, sh_b.z,
+                          wr_a.x, wr_a.y, wr_a.z, wr_b.x, wr_b.y, wr_b.z);
+            pts += item;
+        }
+        char buf[3072];
+        std::snprintf(
+            buf, sizeof(buf),
+            R"({"cmd":"probe_result","req":"%s","ready":"1","n":"%d","sa":"%d","sb":"%d","ax":"%.4f","ay":"%.4f","az":"%.4f","bx":"%.4f","by":"%.4f","bz":"%.4f","ra":"%.4f,%.4f","rb":"%.4f,%.4f","pts":"%s"})",
+            req.c_str(), n_req, skel_a, skel_b, first_a.x, first_a.y, first_a.z, first_b.x, first_b.y, first_b.z,
+            reach_a ? rmin_a : 0.0f, reach_a ? rmax_a : 0.0f, reach_b ? rmin_b : 0.0f, reach_b ? rmax_b : 0.0f,
+            pts.c_str());
+        status(buf);
+        return;
+    }
     if (cmd == "play") {
         const std::string hex = json_str(json, "ped");
         const bool is_sync = json_str(json, "sync") == "1";
@@ -2866,8 +3389,16 @@ void VISE_CALL on_event(void*, vise_str_view_t, vise_str_view_t payload)
             poll_engine_pause();
             update_effective_pause();
         }
+        const std::string sync_clip = json_str(json, "sync_clip");
+        bool sync_clip_ok = true;
+        for (char c : sync_clip)
+            if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+                sync_clip_ok = false;
+        const std::string blend_str = json_str(json, "blend");
+        const float blend_s = blend_str.empty() ? 0.0f : std::strtof(blend_str.c_str(), nullptr);
         play(json_str(json, "clip"), hex, json_str(json, "loop") == "1", is_sync,
-             json_str(json, "keep_phase") == "1", is_player);
+             json_str(json, "keep_phase") == "1", is_player, sync_clip_ok ? sync_clip : std::string(),
+             json_str(json, "fixed_facing") == "1", blend_s == blend_s ? blend_s : 0.0f);
     } else if (cmd == "stop") {
         const std::string hex = json_str(json, "ped");
         uint8_t handle[16];
@@ -2927,11 +3458,14 @@ void tick_slot(Slot& sl, int index, bool& logged)
                 nb->clip_ref = a->clip_ref;
                 nb->clip = a->clip;
                 nb->clip_name = a->clip_name;
+                nb->fixed_facing = a->fixed_facing;
                 std::memcpy(nb->handle, a->handle, 16);
                 nb->ped = is_valid_ptr(ped) ? ped : nullptr;
                 nb->state = nullptr;
                 nb->dormant_t = wnow;
                 nb->t_start = a->t_start;
+                nb->t_origin = a->t_origin;
+                nb->origin_intro = a->origin_intro;
                 nb->t_created = anow;
                 nb->blend_in = 0.08f;
                 {
@@ -2950,6 +3484,7 @@ void tick_slot(Slot& sl, int index, bool& logged)
             nb->clip_ref = a->clip_ref;
             nb->clip = a->clip;
             nb->clip_name = a->clip_name;
+            nb->fixed_facing = a->fixed_facing;
             std::memcpy(nb->handle, a->handle, 16);
             nb->ped = ped;
             nb->state = st;
@@ -2966,6 +3501,8 @@ void tick_slot(Slot& sl, int index, bool& logged)
                 nb->entry_bone[e] = b;
             }
             nb->t_start = a->t_start;
+            nb->t_origin = a->t_origin;
+            nb->origin_intro = a->origin_intro;
             nb->t_created = anow;
             nb->blend_in = 0.08f;
             {
@@ -3039,6 +3576,7 @@ void tick_slot(Slot& sl, int index, bool& logged)
             nb->clip_ref = a->clip_ref;
             nb->clip = a->clip;
             nb->clip_name = a->clip_name;
+            nb->fixed_facing = a->fixed_facing;
             std::memcpy(nb->handle, a->handle, 16);
             nb->ped = ped;
             nb->state = st;
@@ -3055,6 +3593,8 @@ void tick_slot(Slot& sl, int index, bool& logged)
                 nb->entry_bone[e] = b;
             }
             nb->t_start = a->t_start;
+            nb->t_origin = a->t_origin;
+            nb->origin_intro = a->origin_intro;
             nb->t_created = anow;
             nb->blend_in = 0.08f;
             nb->dg_prog_t = wnow; // give the new one its own 1.5 s before it can count as stale
@@ -3130,15 +3670,77 @@ void VISE_CALL on_tick(void*, double dt)
                  g.last_pause_flags.load(std::memory_order_relaxed));
         status(eff_p ? R"({"cmd":"paused","value":"1"})" : R"({"cmd":"paused","value":"0"})");
     }
+    // Log background clip preload completion once on the tick thread
+    const int preloaded = g.preload_done_cnt.exchange(-1, std::memory_order_acq_rel);
+    if (preloaded > 0) {
+        size_t total_cached = 0;
+        {
+            std::lock_guard lk(g.clips_mtx);
+            total_cached = g.clips.size();
+        }
+        plog(VISE_LOG_INFO, "vi-emotes-pose: background preloaded %d clip(s) into RAM cache (%zu total)",
+             preloaded, total_cached);
+    }
+    // Poll native GTA VI shop menu state (MISC::_ON_SHOP_MENU_TOGGLED) separately from shop interior presence (g_CurrentShopHash).
+    // Walking freely inside a shop sets in_shop=1 with shop_ui=0 so the emote wheel remains usable until browsing/buying.
+    {
+        uint32_t shop_hash = 0xFFFFFFFFu;
+        if (g.shop_hash_ready && g.base)
+            shop_hash = *reinterpret_cast<const volatile uint32_t*>(g.base + kCurrentShopHashRva);
+        const bool in_shop = (shop_hash != 0xFFFFFFFFu && shop_hash != 0u);
+        // Clear any stale shop_menu_open if the player left the shop interior (e.g. teleport/death/save load)
+        if (g.last_reported_in_shop && !in_shop)
+            g.shop_menu_open.store(false, std::memory_order_release);
+        const bool shop_tog = g.shop_menu_open.load(std::memory_order_acquire);
+        if (shop_tog != g.last_reported_shop || in_shop != g.last_reported_in_shop) {
+            g.last_reported_shop = shop_tog;
+            g.last_reported_in_shop = in_shop;
+            plog(VISE_LOG_INFO, "vi-emotes-pose: shop_ui=%d in_shop=%d (hash=0x%08X)",
+                 shop_tog ? 1 : 0, in_shop ? 1 : 0, shop_hash);
+            status(std::string(R"({"cmd":"shop_ui","open":")") + (shop_tog ? "1" : "0") +
+                   R"(","in_shop":")" + (in_shop ? "1" : "0") + R"("})");
+        }
+        if (g.ui_state_ready && g.base) {
+            const uint8_t* mgr = *reinterpret_cast<const uint8_t* const volatile*>(g.base + kUiStateMgrPtrRva);
+            if (is_valid_ptr(mgr)) {
+                const uint32_t us = *reinterpret_cast<const volatile uint32_t*>(mgr + 0x3128u);
+                const uint32_t sh = *reinterpret_cast<const volatile uint32_t*>(mgr + 0x311Cu);
+                if (us != g.last_ui_state || sh != g.last_script_ui_hash) {
+                    g.last_ui_state = us;
+                    g.last_script_ui_hash = sh;
+                    plog(VISE_LOG_INFO, "vi-emotes-pose: ui_state=0x%X script_ui=0x%08X", us, sh);
+                }
+            }
+        }
+    }
     g_music.tick();
     if (!g.wheel_open.load(std::memory_order_relaxed)) {
         g.wheel_accum.store(0, std::memory_order_relaxed);
+        g.mouse_dx.store(0, std::memory_order_relaxed);
+        g.mouse_dy.store(0, std::memory_order_relaxed);
+        g.mouse_lmb.store(0, std::memory_order_relaxed);
+        g.mouse_rmb.store(0, std::memory_order_relaxed);
     } else {
         const int cur = g.wheel_accum.load(std::memory_order_acquire);
         const int notches = cur / WHEEL_DELTA;
         if (notches != 0) {
             g.wheel_accum.fetch_sub(notches * WHEEL_DELTA, std::memory_order_acq_rel);
             status(std::string(R"({"cmd":"wheel","delta":")") + std::to_string(notches) + R"("})");
+        }
+        const uint32_t src_mask = g.mouse_src_mask.load(std::memory_order_relaxed);
+        if (src_mask != g.mouse_src_logged) {
+            g.mouse_src_logged = src_mask;
+            plog(VISE_LOG_INFO, "vi-emotes-pose: wheel mouse active (raw=%d rawbuf=%d ll=%d)",
+                 (src_mask & 1u) ? 1 : 0, (src_mask & 2u) ? 1 : 0, (src_mask & 4u) ? 1 : 0);
+        }
+        const int dx = g.mouse_dx.exchange(0, std::memory_order_acq_rel);
+        const int dy = g.mouse_dy.exchange(0, std::memory_order_acq_rel);
+        const int lmb = g.mouse_lmb.exchange(0, std::memory_order_acq_rel);
+        const int rmb = g.mouse_rmb.exchange(0, std::memory_order_acq_rel);
+        if (dx != 0 || dy != 0 || lmb != 0 || rmb != 0) {
+            char mbuf[128];
+            std::snprintf(mbuf, sizeof(mbuf), R"({"cmd":"mouse","dx":"%d","dy":"%d","lmb":"%d","rmb":"%d"})", dx, dy, lmb, rmb);
+            status(mbuf);
         }
     }
     g.log_t += dt;
@@ -3181,6 +3783,8 @@ void VISE_CALL on_tick(void*, double dt)
             status(std::string(R"({"cmd":"stale","list":")") + list + R"("})");
     }
     g.dg_t += dt;
+    poll_input_gate_hooks(dt);
+    poll_pad_bridge(dt);
     if (g.dg_t >= 5.0) {
         g.dg_t = 0;
         // Party Mode diagnostics: how many NPC slots the pose pass is really driving. "stale" = posed
@@ -3230,6 +3834,34 @@ void VISE_CALL on_tick(void*, double dt)
     free_retired();
 }
 
+bool seh_read_shop_toggle_arg(void* ctx, bool* out_open)
+{
+    __try {
+        if (!is_valid_ptr(ctx))
+            return false;
+        const auto* bytes = static_cast<const uint8_t*>(ctx);
+        const int32_t nargs = *reinterpret_cast<const int32_t*>(bytes + 0x10);
+        if (nargs < 1)
+            return false;
+        const uint32_t* args = *reinterpret_cast<const uint32_t* const*>(bytes);
+        if (!is_valid_ptr(args))
+            return false;
+        *out_open = (args[0] != 0u);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void on_shop_menu_toggled(void* ctx)
+{
+    bool open = false;
+    if (seh_read_shop_toggle_arg(ctx, &open))
+        g.shop_menu_open.store(open, std::memory_order_release);
+    if (g.shop_toggle_original)
+        g.shop_toggle_original(ctx);
+}
+
 bool check_fn(const GameFn& f, const char* name)
 {
     if (std::memcmp(reinterpret_cast<const void*>(g.base + f.rva), f.start, sizeof(f.start)) != 0) {
@@ -3237,6 +3869,1958 @@ bool check_fn(const GameFn& f, const char* name)
         return false;
     }
     return true;
+}
+
+// ---- Universal other-mod input gate while the emote wheel is open -------------------------------
+// Silences gamepad and keyboard polling from other mod menus (vise-menu.asi, Kerosene.asi,
+// Menyoo version.dll, ViceHook.dll, and any third-party .asi/.dll) while the emote wheel is
+// open + during post-close release grace, while keeping input intact for GTA VI and VI Emotes.
+
+struct GateRange {
+    uintptr_t lo = 0;
+    uintptr_t hi = 0;
+};
+
+struct GateNearHook {
+    bool installed = false;
+    uint8_t* target = nullptr;
+    size_t copy_len = 0;
+    uint8_t orig_bytes[16]{};
+    void* trampoline = nullptr;
+};
+
+struct GateSlotHook {
+    bool installed = false;
+    void** slot = nullptr;
+    void* orig_fn = nullptr;
+    void* direct_fn = nullptr; // real OS/SDL function on disk when a 3rd-party mod hooked slot before us
+};
+
+struct GateIatBypass {
+    void** slot = nullptr;
+    void* orig_mod_fn = nullptr;
+    void* stub = nullptr;
+};
+
+struct GateTrampPage {
+    uint8_t* base = nullptr;
+    size_t used = 0;
+    size_t cap = 0;
+};
+
+struct GateHidHandle {
+    HANDLE h = nullptr;
+    bool is_hid = false;
+    uint16_t vid = 0;
+    uint16_t pid = 0;
+};
+
+struct GatePendingOv {
+    OVERLAPPED* ov = nullptr;
+    HANDLE h = nullptr;
+    uint8_t* buf = nullptr;
+    DWORD cap = 0;
+};
+
+struct GateBlockLogEntry {
+    const char* api = nullptr;
+    uintptr_t mod_base = 0;
+};
+
+struct InputGate {
+    std::mutex mtx;
+    GateRange allow[32]{};
+    std::atomic<int> allow_cnt{0};
+    std::atomic<uint8_t> active_byte{0};
+    std::vector<GateTrampPage> pages;
+    std::vector<GateIatBypass> iat_bypasses;
+    int hooked_cnt = 0;
+    int bypass_cnt = 0;
+    bool logged_once = false;
+
+    std::mutex hid_mtx;
+    GateHidHandle hid_handles[64]{};
+    int hid_next = 0;
+    GatePendingOv pending_ov[64]{};
+    int ov_next = 0;
+
+    std::mutex log_mtx;
+    GateBlockLogEntry logged_blocks[24]{};
+    int logged_block_cnt = 0;
+
+    GateNearHook x14_get_state{};
+    GateNearHook x14_get_state_ex{};
+    GateNearHook x14_raw_state{};
+    GateNearHook x14_compat_state{};
+    GateNearHook x910_get_state{};
+    GateNearHook x13_get_state{};
+    GateNearHook x13_get_state_ex{};
+    GateNearHook vh_get_pad{};
+    GateNearHook u32_async_key{};
+    GateNearHook u32_key_state{};
+    GateSlotHook u32_kbd_state{};
+    GateSlotHook u32_raw_input{};
+    GateNearHook u32_raw_buf{};
+    GateNearHook w32u_async_key{};
+    GateNearHook hid_usages{};
+    GateNearHook hid_usage_val{};
+    GateNearHook hidd_get_attrs{};
+    GateNearHook hidd_get_ppd{};
+    GateNearHook hidd_input_rep{};
+    GateNearHook kb_read_file{};
+    GateNearHook kb_get_ov{};
+    GateNearHook kb_get_ov_ex{};
+    GateNearHook nt_read_file{};
+    GateNearHook mm_joy_pos{};
+    GateNearHook mm_joy_pos_ex{};
+    GateSlotHook sdl_gp_btn{};
+    GateSlotHook sdl_gp_axis{};
+    GateSlotHook sdl_joy_btn{};
+    GateSlotHook sdl_joy_axis{};
+    GateSlotHook sdl_joy_hat{};
+    GateSlotHook sdl_kbd_state{};
+} g_gate;
+
+struct JoyInfoEx {
+    DWORD dwSize;
+    DWORD dwFlags;
+    DWORD dwXpos;
+    DWORD dwYpos;
+    DWORD dwZpos;
+    DWORD dwRpos;
+    DWORD dwUpos;
+    DWORD dwVpos;
+    DWORD dwButtons;
+    DWORD dwButtonNumber;
+    DWORD dwPOV;
+    DWORD dwReserved1;
+    DWORD dwReserved2;
+};
+
+struct JoyInfo {
+    UINT wXpos;
+    UINT wYpos;
+    UINT wZpos;
+    UINT wButtons;
+};
+
+struct HidAttributes {
+    ULONG Size;
+    USHORT VendorID;
+    USHORT ProductID;
+    USHORT VersionNumber;
+};
+
+struct NtIoStatusBlock {
+    union {
+        LONG Status;
+        void* Pointer;
+    };
+    ULONG_PTR Information;
+};
+
+using XInputGetStateFn = DWORD(WINAPI*)(DWORD, void*);
+using ViceGetPadStateFn = uint8_t (*)(void*);
+using GetAsyncKeyStateFn = SHORT(WINAPI*)(int);
+using GetKeyStateFn = SHORT(WINAPI*)(int);
+using GetKeyboardStateFn = BOOL(WINAPI*)(PBYTE);
+using GetRawInputDataFn = UINT(WINAPI*)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
+using GetRawInputBufferFn = UINT(WINAPI*)(PRAWINPUT, PUINT, UINT);
+using HidPGetUsagesFn = LONG(WINAPI*)(int, uint16_t, uint16_t, uint16_t*, uint32_t*, void*, char*, uint32_t);
+using HidPGetUsageValueFn = LONG(WINAPI*)(int, uint16_t, uint16_t, uint16_t, uint32_t*, void*, char*, uint32_t);
+using HidDGetAttrsFn = BOOLEAN(WINAPI*)(HANDLE, HidAttributes*);
+using HidDGetPpdFn = BOOLEAN(WINAPI*)(HANDLE, void**);
+using HidDGetInputReportFn = BOOLEAN(WINAPI*)(HANDLE, PVOID, ULONG);
+using ReadFileFn = BOOL(WINAPI*)(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+using GetOverlappedResultFn = BOOL(WINAPI*)(HANDLE, LPOVERLAPPED, LPDWORD, BOOL);
+using GetOverlappedResultExFn = BOOL(WINAPI*)(HANDLE, LPOVERLAPPED, LPDWORD, DWORD, BOOL);
+using NtReadFileFn = LONG(NTAPI*)(HANDLE, HANDLE, void*, void*, NtIoStatusBlock*, void*, ULONG, LARGE_INTEGER*, PULONG);
+using JoyGetPosFn = UINT(WINAPI*)(UINT, JoyInfo*);
+using JoyGetPosExFn = UINT(WINAPI*)(UINT, JoyInfoEx*);
+using SdlGpBtnFn = uint8_t (*)(void*, int);
+using SdlGpAxisFn = int16_t (*)(void*, int);
+using SdlJoyBtnFn = uint8_t (*)(void*, int);
+using SdlJoyAxisFn = int16_t (*)(void*, int);
+using SdlJoyHatFn = uint8_t (*)(void*, int);
+using SdlKbdStateFn = const uint8_t* (*)(int*);
+
+void log_gate_block_once(const char* api_name, void* caller)
+{
+    HMODULE mod = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(caller), &mod);
+    const uintptr_t mb = reinterpret_cast<uintptr_t>(mod);
+    {
+        std::lock_guard lk(g_gate.log_mtx);
+        for (int i = 0; i < g_gate.logged_block_cnt; ++i) {
+            if (g_gate.logged_blocks[i].api == api_name && g_gate.logged_blocks[i].mod_base == mb)
+                return;
+        }
+        if (g_gate.logged_block_cnt >= 24)
+            return;
+        g_gate.logged_blocks[g_gate.logged_block_cnt++] = {api_name, mb};
+    }
+    char mod_name[MAX_PATH] = "unknown";
+    if (mod) {
+        wchar_t wpath[MAX_PATH]{};
+        if (GetModuleFileNameW(mod, wpath, MAX_PATH) > 0) {
+            const wchar_t* slash = wcsrchr(wpath, L'\\');
+            const wchar_t* base_w = slash ? slash + 1 : wpath;
+            WideCharToMultiByte(CP_UTF8, 0, base_w, -1, mod_name, MAX_PATH, nullptr, nullptr);
+        }
+    }
+    plog(VISE_LOG_INFO, "vi-emotes-pose: input gate blocked %s from %s", api_name, mod_name);
+}
+
+uint32_t sony_bt_crc32(const uint8_t* data, size_t len)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    auto feed = [&](uint8_t b) {
+        crc ^= b;
+        for (int i = 0; i < 8; ++i)
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+    };
+    feed(0xA1u);
+    for (size_t i = 0; i < len; ++i)
+        feed(data[i]);
+    return ~crc;
+}
+
+void neutralize_hid_report(uint8_t* buf, size_t len, uint16_t vid, uint16_t pid)
+{
+    if (!buf || len < 4)
+        return;
+    const uint8_t rid = buf[0];
+    const bool is_dualsense = (vid == 0x054Cu) && (pid == 0x0CE6u || pid == 0x0DF2u);
+    const bool is_sony = (vid == 0x054Cu);
+    const bool is_nintendo = (vid == 0x057Eu);
+
+    if (is_dualsense && rid == 0x01u && len >= 48) {
+        // DualSense USB report 0x01
+        buf[1] = 0x80u;
+        buf[2] = 0x80u;
+        buf[3] = 0x80u;
+        buf[4] = 0x80u;
+        buf[5] = 0x00u;
+        buf[6] = 0x00u;
+        buf[8] = 0x08u;
+        buf[9] = 0x00u;
+        buf[10] = 0x00u;
+        return;
+    }
+    if (is_dualsense && rid == 0x31u && len >= 12) {
+        // DualSense Bluetooth report 0x31
+        buf[2] = 0x80u;
+        buf[3] = 0x80u;
+        buf[4] = 0x80u;
+        buf[5] = 0x80u;
+        buf[6] = 0x00u;
+        buf[7] = 0x00u;
+        buf[9] = 0x08u;
+        buf[10] = 0x00u;
+        buf[11] = 0x00u;
+        if (len >= 78) {
+            const uint32_t crc = sony_bt_crc32(buf, 74);
+            std::memcpy(buf + 74, &crc, 4);
+        }
+        return;
+    }
+    if ((is_sony || rid == 0x11u) && rid == 0x11u && len >= 12) {
+        // DualShock 4 Bluetooth extended report 0x11 (78 bytes)
+        buf[3] = 0x80u;
+        buf[4] = 0x80u;
+        buf[5] = 0x80u;
+        buf[6] = 0x80u;
+        buf[7] = 0x08u;
+        buf[8] = 0x00u;
+        buf[9] &= 0xFCu;
+        buf[10] = 0x00u;
+        buf[11] = 0x00u;
+        if (len >= 78) {
+            const uint32_t crc = sony_bt_crc32(buf, 74);
+            std::memcpy(buf + 74, &crc, 4);
+        }
+        return;
+    }
+    if (is_sony && rid == 0x01u && len >= 10) {
+        // DualShock 4 USB or basic Bluetooth report 0x01 (also DualSense basic BT 0x01)
+        buf[1] = 0x80u;
+        buf[2] = 0x80u;
+        buf[3] = 0x80u;
+        buf[4] = 0x80u;
+        buf[5] = 0x08u;
+        buf[6] = 0x00u;
+        buf[7] &= 0xFCu;
+        buf[8] = 0x00u;
+        buf[9] = 0x00u;
+        return;
+    }
+    if (is_nintendo && rid == 0x30u && len >= 12) {
+        // Nintendo Switch Pro full report 0x30
+        buf[3] = 0x00u;
+        buf[4] = 0x00u;
+        buf[5] = 0x00u;
+        buf[6] = 0x00u;
+        buf[7] = 0x08u;
+        buf[8] = 0x80u;
+        buf[9] = 0x00u;
+        buf[10] = 0x08u;
+        buf[11] = 0x80u;
+        return;
+    }
+    if (is_nintendo && rid == 0x3Fu && len >= 4) {
+        buf[1] = 0x00u;
+        buf[2] = 0x00u;
+        buf[3] = 0x08u;
+        return;
+    }
+    // Generic fallback for any other HID gamepad report
+    if (len >= 10) {
+        buf[1] = 0x80u;
+        buf[2] = 0x80u;
+        buf[3] = 0x80u;
+        buf[4] = 0x80u;
+        buf[5] = 0x08u;
+        buf[6] = 0x00u;
+        buf[7] = 0x00u;
+        buf[8] = 0x00u;
+        buf[9] = 0x00u;
+    }
+}
+
+void record_hid_handle(HANDLE h, bool is_hid, uint16_t vid, uint16_t pid)
+{
+    if (!h || h == INVALID_HANDLE_VALUE)
+        return;
+    std::lock_guard lk(g_gate.hid_mtx);
+    for (int i = 0; i < 64; ++i) {
+        if (g_gate.hid_handles[i].h == h) {
+            g_gate.hid_handles[i] = {h, is_hid, vid, pid};
+            return;
+        }
+    }
+    g_gate.hid_handles[g_gate.hid_next & 63] = {h, is_hid, vid, pid};
+    ++g_gate.hid_next;
+}
+
+HidDGetAttrsFn g_orig_hidd_get_attrs = nullptr;
+
+bool lookup_or_probe_hid_handle(HANDLE h, DWORD read_len, uint16_t& vid_out, uint16_t& pid_out, bool allow_probe)
+{
+    if (!h || h == INVALID_HANDLE_VALUE)
+        return false;
+    {
+        std::lock_guard lk(g_gate.hid_mtx);
+        for (int i = 0; i < 64; ++i) {
+            if (g_gate.hid_handles[i].h == h) {
+                if (g_gate.hid_handles[i].is_hid) {
+                    vid_out = g_gate.hid_handles[i].vid;
+                    pid_out = g_gate.hid_handles[i].pid;
+                    return true;
+                }
+                return false;
+            }
+        }
+    }
+    if (!allow_probe || read_len == 0 || read_len > 4096 || !g_orig_hidd_get_attrs)
+        return false;
+    if (GetFileType(h) == FILE_TYPE_DISK) {
+        record_hid_handle(h, false, 0, 0);
+        return false;
+    }
+    HidAttributes attr{};
+    attr.Size = sizeof(attr);
+    if (g_orig_hidd_get_attrs(h, &attr)) {
+        record_hid_handle(h, true, attr.VendorID, attr.ProductID);
+        vid_out = attr.VendorID;
+        pid_out = attr.ProductID;
+        return true;
+    }
+    record_hid_handle(h, false, 0, 0);
+    return false;
+}
+
+void record_pending_ov(OVERLAPPED* ov, HANDLE h, void* buf, DWORD cap)
+{
+    if (!ov || !buf)
+        return;
+    std::lock_guard lk(g_gate.hid_mtx);
+    for (int i = 0; i < 64; ++i) {
+        if (g_gate.pending_ov[i].ov == ov) {
+            g_gate.pending_ov[i] = {ov, h, static_cast<uint8_t*>(buf), cap};
+            return;
+        }
+    }
+    g_gate.pending_ov[g_gate.ov_next & 63] = {ov, h, static_cast<uint8_t*>(buf), cap};
+    ++g_gate.ov_next;
+}
+
+bool consume_pending_ov(OVERLAPPED* ov, HANDLE& h_out, uint8_t*& buf_out, DWORD& cap_out)
+{
+    if (!ov)
+        return false;
+    std::lock_guard lk(g_gate.hid_mtx);
+    for (int i = 0; i < 64; ++i) {
+        if (g_gate.pending_ov[i].ov == ov) {
+            h_out = g_gate.pending_ov[i].h;
+            buf_out = g_gate.pending_ov[i].buf;
+            cap_out = g_gate.pending_ov[i].cap;
+            g_gate.pending_ov[i].ov = nullptr;
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool input_gate_active()
+{
+    if (g.wheel_open.load(std::memory_order_acquire) || g.wheel_hold.load(std::memory_order_acquire))
+        return true;
+    const uint64_t until = g.wheel_lock_until_ms.load(std::memory_order_acquire);
+    return until != 0 && GetTickCount64() < until;
+}
+
+void sync_gate_active_byte()
+{
+    g_gate.active_byte.store(input_gate_active() ? 1u : 0u, std::memory_order_release);
+}
+
+inline bool is_allowed_input_caller(void* ret_addr)
+{
+    const uintptr_t p = reinterpret_cast<uintptr_t>(ret_addr);
+    const int n = g_gate.allow_cnt.load(std::memory_order_acquire);
+    for (int i = 0; i < n; ++i) {
+        if (p >= g_gate.allow[i].lo && p < g_gate.allow[i].hi)
+            return true;
+    }
+    return false;
+}
+
+bool pe_image_range(void* base_ptr, uintptr_t& lo, uintptr_t& hi)
+{
+    if (!base_ptr)
+        return false;
+    const auto* base = static_cast<const uint8_t*>(base_ptr);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 || dos->e_lfanew > 0x10000)
+        return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage == 0)
+        return false;
+    lo = reinterpret_cast<uintptr_t>(base);
+    hi = lo + nt->OptionalHeader.SizeOfImage;
+    return hi > lo;
+}
+
+void add_allow_range_locked(uintptr_t lo, uintptr_t hi)
+{
+    if (hi <= lo)
+        return;
+    const int cur = g_gate.allow_cnt.load(std::memory_order_relaxed);
+    for (int i = 0; i < cur; ++i) {
+        if (g_gate.allow[i].lo == lo && g_gate.allow[i].hi == hi)
+            return;
+    }
+    if (cur >= 32)
+        return;
+    g_gate.allow[cur].lo = lo;
+    g_gate.allow[cur].hi = hi;
+    g_gate.allow_cnt.store(cur + 1, std::memory_order_release);
+}
+
+void add_allow_module_locked(HMODULE mod)
+{
+    uintptr_t lo = 0, hi = 0;
+    if (pe_image_range(mod, lo, hi))
+        add_allow_range_locked(lo, hi);
+}
+
+void refresh_allowlist_locked()
+{
+    add_allow_module_locked(GetModuleHandleW(nullptr));
+    HMODULE self = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&input_gate_active), &self))
+        add_allow_module_locked(self);
+    if (g.base) {
+        uintptr_t lo = 0, hi = 0;
+        if (pe_image_range(reinterpret_cast<void*>(g.base), lo, hi))
+            add_allow_range_locked(lo, hi);
+    }
+    static constexpr const wchar_t* kAllowedMods[] = {
+        L"vise-luau.asi", L"vise_core.dll", L"vise-mnk.asi", L"xinput1_4.dll", L"SDL3.dll",
+        L"user32.dll",    L"win32u.dll",    L"hid.dll",      L"winmm.dll",     L"winmmbase.dll",
+        L"kernel32.dll",  L"kernelbase.dll", L"ntdll.dll",
+    };
+    for (const wchar_t* name : kAllowedMods)
+        add_allow_module_locked(GetModuleHandleW(name));
+}
+
+uint8_t* alloc_near_trampoline_locked(void* target, size_t need)
+{
+    const intptr_t t = reinterpret_cast<intptr_t>(target);
+    constexpr intptr_t kMaxDist = 0x70000000ll;
+    for (GateTrampPage& pg : g_gate.pages) {
+        const intptr_t p = reinterpret_cast<intptr_t>(pg.base + pg.used);
+        const intptr_t d = p - t;
+        if (d > -kMaxDist && d < kMaxDist && pg.used + need <= pg.cap) {
+            uint8_t* out = pg.base + pg.used;
+            pg.used += (need + 15u) & ~size_t{15u};
+            return out;
+        }
+    }
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uintptr_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000u;
+    const uintptr_t min_a = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+    const uintptr_t max_a = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+    const uintptr_t center = (reinterpret_cast<uintptr_t>(target) / gran) * gran;
+    for (int dir = 0; dir < 2; ++dir) {
+        for (uintptr_t step = gran; step < static_cast<uintptr_t>(kMaxDist); step += gran) {
+            uintptr_t cand = 0;
+            if (dir == 0) {
+                if (center + step < center || center + step >= max_a)
+                    break;
+                cand = center + step;
+            } else {
+                if (center < step || center - step < min_a)
+                    break;
+                cand = center - step;
+            }
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<void*>(cand), &mbi, sizeof(mbi)) == 0)
+                break;
+            if (mbi.State != MEM_FREE) {
+                if (dir == 0) {
+                    const uintptr_t skip = (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
+                    if (skip > cand)
+                        step = ((skip - center + gran - 1u) / gran) * gran - gran;
+                }
+                continue;
+            }
+            void* mem = VirtualAlloc(reinterpret_cast<void*>(cand), 4096, MEM_COMMIT | MEM_RESERVE,
+                                     PAGE_EXECUTE_READWRITE);
+            if (mem) {
+                GateTrampPage pg{static_cast<uint8_t*>(mem), 0, 4096};
+                pg.used = (need + 15u) & ~size_t{15u};
+                g_gate.pages.push_back(pg);
+                return static_cast<uint8_t*>(mem);
+            }
+        }
+    }
+    return nullptr;
+}
+
+size_t match_safe_x64_prologue(const uint8_t* p)
+{
+    // mov [rsp+8], rbx; push rdi (6 bytes) -> xinput1_4/9_1_0/1_3, user32!GetAsyncKeyState
+    if (p[0] == 0x48 && p[1] == 0x89 && p[2] == 0x5C && p[3] == 0x24 && p[4] == 0x08 && p[5] == 0x57)
+        return 6;
+    // mov [rsp+8], rbx; mov [rsp+10], rsi/rbp (5 bytes copied) -> xinput1_4!compat, kernelbase!ReadFile/GetOverlappedResult
+    if (p[0] == 0x48 && p[1] == 0x89 && p[2] == 0x5C && p[3] == 0x24 && p[4] == 0x08 && p[5] == 0x48 && p[6] == 0x89)
+        return 5;
+    // mov [rsp+18], rbx; push rbp/rdi (5 bytes copied) -> hid!HidD_GetAttributes, hid!HidD_GetPreparsedData
+    if (p[0] == 0x48 && p[1] == 0x89 && p[2] == 0x5C && p[3] == 0x24 && p[4] == 0x18 && (p[5] == 0x55 || p[5] == 0x57))
+        return 5;
+    // push rdi; sub rsp, imm8 (6 bytes) -> ViceHook!getPadState
+    if (p[0] == 0x40 && p[1] == 0x57 && p[2] == 0x48 && p[3] == 0x83 && p[4] == 0xEC)
+        return 6;
+    // push rbx; sub rsp, imm8 (6 bytes) -> user32!GetKeyState
+    if (p[0] == 0x40 && p[1] == 0x53 && p[2] == 0x48 && p[3] == 0x83 && p[4] == 0xEC)
+        return 6;
+    // mov r10, rcx; mov eax, imm32 (8 bytes) -> win32u!NtUserGetAsyncKeyState (all Win10/11 builds)
+    if (p[0] == 0x4C && p[1] == 0x8B && p[2] == 0xD1 && p[3] == 0xB8)
+        return 8;
+    // mov [rsp+20], rbp; push rdi (6 bytes) -> hid!HidP_GetUsageValue
+    if (p[0] == 0x48 && p[1] == 0x89 && p[2] == 0x6C && p[3] == 0x24 && p[4] == 0x20 && p[5] == 0x57)
+        return 6;
+    // mov rax, rsp; mov [rax+20], r9 (7 bytes) -> hid!HidP_GetUsages
+    if (p[0] == 0x48 && p[1] == 0x8B && p[2] == 0xC4 && p[3] == 0x4C && p[4] == 0x89 && p[5] == 0x48 && p[6] == 0x20)
+        return 7;
+    // sub rsp, 0x48; lea rax, [rsp+0x68] (9 bytes) -> hid!HidD_GetInputReport
+    if (p[0] == 0x48 && p[1] == 0x83 && p[2] == 0xEC && p[3] == 0x48 && p[4] == 0x48 && p[5] == 0x8D && p[6] == 0x44 &&
+        p[7] == 0x24 && p[8] == 0x68)
+        return 9;
+    // sub rsp, 0x28; mov rax, gs:[0x30] (13 bytes) -> user32!GetRawInputBuffer
+    if (p[0] == 0x48 && p[1] == 0x83 && p[2] == 0xEC && p[3] == 0x28 && p[4] == 0x65 && p[5] == 0x48 && p[6] == 0x8B &&
+        p[7] == 0x04 && p[8] == 0x25 && p[9] == 0x30 && p[10] == 0x00 && p[11] == 0x00 && p[12] == 0x00)
+        return 13;
+    return 0;
+}
+
+bool install_near_hook_locked(GateNearHook& h, void* target_fn, void* detour_fn, void** orig_out)
+{
+    if (h.installed || !target_fn || !detour_fn)
+        return h.installed;
+    auto* t = static_cast<uint8_t*>(target_fn);
+    const size_t copy_len = match_safe_x64_prologue(t);
+    if (copy_len < 5 || copy_len > 14)
+        return false;
+    uint8_t* mem = alloc_near_trampoline_locked(t, 64);
+    if (!mem)
+        return false;
+
+    // [0..13]: detour bridge -> FF 25 00 00 00 00 <abs64 detour_fn>
+    uint8_t* bridge = mem;
+    bridge[0] = 0xFF;
+    bridge[1] = 0x25;
+    std::memset(bridge + 2, 0, 4);
+    const uint64_t detour_addr = reinterpret_cast<uint64_t>(detour_fn);
+    std::memcpy(bridge + 6, &detour_addr, 8);
+
+    // [16..]: original trampoline -> <copied prologue> + FF 25 00 00 00 00 <abs64 target+copy_len>
+    uint8_t* tramp = mem + 16;
+    std::memcpy(tramp, t, copy_len);
+    tramp[copy_len] = 0xFF;
+    tramp[copy_len + 1] = 0x25;
+    std::memset(tramp + copy_len + 2, 0, 4);
+    const uint64_t resume_addr = reinterpret_cast<uint64_t>(t + copy_len);
+    std::memcpy(tramp + copy_len + 6, &resume_addr, 8);
+    FlushInstructionCache(GetCurrentProcess(), mem, 64);
+
+    const int64_t rel = reinterpret_cast<int64_t>(bridge) - reinterpret_cast<int64_t>(t + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX)
+        return false;
+
+    std::memcpy(h.orig_bytes, t, copy_len);
+    DWORD old_prot = 0;
+    if (!VirtualProtect(t, copy_len < 8 ? 8 : copy_len, PAGE_EXECUTE_READWRITE, &old_prot))
+        return false;
+    *orig_out = tramp;
+    const int32_t rel32 = static_cast<int32_t>(rel);
+    if (copy_len <= 8) {
+        uint8_t patch[8]{};
+        std::memcpy(patch, t, 8);
+        patch[0] = 0xE9;
+        std::memcpy(patch + 1, &rel32, 4);
+        for (size_t i = 5; i < copy_len; ++i)
+            patch[i] = 0x90;
+        uint64_t patch_q = 0;
+        std::memcpy(&patch_q, patch, 8);
+        _InterlockedExchange64(reinterpret_cast<volatile long long*>(t), static_cast<long long>(patch_q));
+    } else {
+        for (size_t i = 5; i < copy_len; ++i)
+            t[i] = 0x90;
+        uint8_t patch[8]{};
+        std::memcpy(patch, t, 8);
+        patch[0] = 0xE9;
+        std::memcpy(patch + 1, &rel32, 4);
+        uint64_t patch_q = 0;
+        std::memcpy(&patch_q, patch, 8);
+        _InterlockedExchange64(reinterpret_cast<volatile long long*>(t), static_cast<long long>(patch_q));
+    }
+    FlushInstructionCache(GetCurrentProcess(), t, copy_len < 8 ? 8 : copy_len);
+    DWORD dummy = 0;
+    VirtualProtect(t, copy_len < 8 ? 8 : copy_len, old_prot, &dummy);
+
+    h.target = t;
+    h.copy_len = copy_len;
+    h.trampoline = tramp;
+    h.installed = true;
+    ++g_gate.hooked_cnt;
+    return true;
+}
+
+// Reads the original pointer stored in a PE module's .data slot from disk (rebased to live module base)
+// so if a 3rd-party mod (e.g. Menyoo) hooked an SDL3 slot before us, we can bypass it cleanly for allowed callers.
+void* read_disk_pe_slot_target(HMODULE mod, void* live_slot)
+{
+    if (!mod || !live_slot)
+        return nullptr;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(mod);
+    const uintptr_t slot_addr = reinterpret_cast<uintptr_t>(live_slot);
+    if (slot_addr <= base)
+        return nullptr;
+    const uint32_t slot_rva = static_cast<uint32_t>(slot_addr - base);
+    wchar_t wpath[MAX_PATH]{};
+    if (GetModuleFileNameW(mod, wpath, MAX_PATH) == 0)
+        return nullptr;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, wpath, L"rb") != 0 || !f)
+        return nullptr;
+    void* result = nullptr;
+    IMAGE_DOS_HEADER dos{};
+    if (std::fread(&dos, sizeof(dos), 1, f) == 1 && dos.e_magic == IMAGE_DOS_SIGNATURE) {
+        if (std::fseek(f, dos.e_lfanew, SEEK_SET) == 0) {
+            IMAGE_NT_HEADERS64 nt{};
+            if (std::fread(&nt, sizeof(nt), 1, f) == 1 && nt.Signature == IMAGE_NT_SIGNATURE) {
+                const uint64_t pref_base = nt.OptionalHeader.ImageBase;
+                const WORD nsec = nt.FileHeader.NumberOfSections;
+                for (WORD i = 0; i < nsec; ++i) {
+                    IMAGE_SECTION_HEADER sec{};
+                    if (std::fread(&sec, sizeof(sec), 1, f) != 1)
+                        break;
+                    if (slot_rva >= sec.VirtualAddress && slot_rva + 8u <= sec.VirtualAddress + sec.SizeOfRawData) {
+                        const uint32_t foff = sec.PointerToRawData + (slot_rva - sec.VirtualAddress);
+                        uint64_t disk_val = 0;
+                        if (std::fseek(f, static_cast<long>(foff), SEEK_SET) == 0 &&
+                            std::fread(&disk_val, sizeof(disk_val), 1, f) == 1) {
+                            if (disk_val >= pref_base && disk_val < pref_base + nt.OptionalHeader.SizeOfImage) {
+                                result = reinterpret_cast<void*>(base + (disk_val - pref_base));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    std::fclose(f);
+    return result;
+}
+
+bool install_slot_hook_locked(GateSlotHook& h, HMODULE owner_mod, void* export_fn, void* detour_fn, void** orig_out,
+                              void** direct_out = nullptr)
+{
+    if (h.installed || !export_fn || !detour_fn)
+        return h.installed;
+    const auto* p = static_cast<const uint8_t*>(export_fn);
+    size_t instr_len = 0;
+    int32_t disp = 0;
+    if (p[0] == 0x48 && p[1] == 0xFF && p[2] == 0x25) {
+        instr_len = 7;
+        std::memcpy(&disp, p + 3, 4);
+    } else if (p[0] == 0xFF && p[1] == 0x25) {
+        instr_len = 6;
+        std::memcpy(&disp, p + 2, 4);
+    } else {
+        return false;
+    }
+    auto** slot = reinterpret_cast<void**>(const_cast<uint8_t*>(p + instr_len) + disp);
+    DWORD old_prot = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot))
+        return false;
+    void* orig = *slot;
+    void* direct = orig;
+    if (owner_mod && !is_allowed_input_caller(orig)) {
+        if (void* disk_fn = read_disk_pe_slot_target(owner_mod, slot))
+            direct = disk_fn;
+    }
+    *orig_out = orig;
+    if (direct_out)
+        *direct_out = direct;
+    InterlockedExchangePointer(slot, detour_fn);
+    DWORD dummy = 0;
+    VirtualProtect(slot, sizeof(void*), old_prot, &dummy);
+
+    h.slot = slot;
+    h.orig_fn = orig;
+    h.direct_fn = direct;
+    h.installed = true;
+    ++g_gate.hooked_cnt;
+    return true;
+}
+
+void remove_near_hook_locked(GateNearHook& h)
+{
+    if (!h.installed || !h.target)
+        return;
+    const size_t prot_len = h.copy_len < 8 ? 8 : h.copy_len;
+    DWORD old_prot = 0;
+    if (VirtualProtect(h.target, prot_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        if (h.copy_len <= 8) {
+            uint8_t restore[8]{};
+            std::memcpy(restore, h.target, 8);
+            std::memcpy(restore, h.orig_bytes, h.copy_len);
+            uint64_t q = 0;
+            std::memcpy(&q, restore, 8);
+            _InterlockedExchange64(reinterpret_cast<volatile long long*>(h.target), static_cast<long long>(q));
+        } else {
+            std::memcpy(h.target, h.orig_bytes, h.copy_len);
+        }
+        FlushInstructionCache(GetCurrentProcess(), h.target, prot_len);
+        DWORD dummy = 0;
+        VirtualProtect(h.target, prot_len, old_prot, &dummy);
+    }
+    h.installed = false;
+}
+
+// Wraps any hijacked IAT entry in an allowed host module (e.g. vodka.exe or SDL3.dll hooked by
+// Menyoo version.dll for input snooping) with a signature-agnostic 43-byte x64 bypass stub:
+//   wheel closed -> calls orig_mod_fn (Menyoo works normally)
+//   wheel open   -> calls real_os_fn directly (bypasses Menyoo snoop, keeps game + VI Emotes 100% live)
+uint8_t* emit_iat_bypass_stub_locked(void* orig_mod_fn, void* real_os_fn)
+{
+    uint8_t* mem = alloc_near_trampoline_locked(reinterpret_cast<void*>(&g_gate), 48);
+    if (!mem) {
+        // Fallback: allocate anywhere (stub only uses absolute 64-bit addresses)
+        void* p = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!p)
+            return nullptr;
+        g_gate.pages.push_back({static_cast<uint8_t*>(p), 48, 4096});
+        mem = static_cast<uint8_t*>(p);
+    }
+    const uint64_t flag_addr = reinterpret_cast<uint64_t>(&g_gate.active_byte);
+    const uint64_t orig_addr = reinterpret_cast<uint64_t>(orig_mod_fn);
+    const uint64_t real_addr = reinterpret_cast<uint64_t>(real_os_fn);
+    uint8_t* c = mem;
+    // mov rax, flag_addr (10B)
+    *c++ = 0x48;
+    *c++ = 0xB8;
+    std::memcpy(c, &flag_addr, 8);
+    c += 8;
+    // cmp byte ptr [rax], 0 (3B)
+    *c++ = 0x80;
+    *c++ = 0x38;
+    *c++ = 0x00;
+    // jne +17 (2B) -> jumps over 3B NOP pad + 6B indirect jmp + 8B aligned orig_addr
+    *c++ = 0x75;
+    *c++ = 0x11;
+    // 3B NOP pad so orig_addr sits at 8-byte aligned offset +24 (atomic hot-reload updates)
+    *c++ = 0x90;
+    *c++ = 0x90;
+    *c++ = 0x90;
+    // jmp qword ptr [rip + 0]; dq orig_addr (14B; orig_addr @ +24)
+    *c++ = 0xFF;
+    *c++ = 0x25;
+    std::memset(c, 0, 4);
+    c += 4;
+    std::memcpy(c, &orig_addr, 8);
+    c += 8;
+    // bypass: jmp qword ptr [rip + 0]; dq real_addr (14B; real_addr @ +38)
+    *c++ = 0xFF;
+    *c++ = 0x25;
+    std::memset(c, 0, 4);
+    c += 4;
+    std::memcpy(c, &real_addr, 8);
+    c += 8;
+    FlushInstructionCache(GetCurrentProcess(), mem, 48);
+    return mem;
+}
+
+bool is_iat_bypass_stub_locked(void* fn)
+{
+    for (const GateIatBypass& b : g_gate.iat_bypasses) {
+        if (b.stub == fn)
+            return true;
+    }
+    return false;
+}
+
+void install_host_iat_bypasses_for_module_locked(HMODULE host_mod)
+{
+    if (!host_mod)
+        return;
+    const auto* base = reinterpret_cast<const uint8_t*>(host_mod);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return;
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress || !dir.Size)
+        return;
+
+    auto is_watched_fn = [](const char* name) -> bool {
+        static constexpr const char* kWatched[] = {
+            "ReadFile",           "GetOverlappedResult", "GetOverlappedResultEx",
+            "CreateFileW",        "CreateFileA",         "HidD_GetAttributes",
+            "HidD_GetPreparsedData", "HidD_GetInputReport", "HidP_GetUsages",
+            "HidP_GetUsageValue", "XInputGetState",      "GetRawInputData",
+            "GetRawInputBuffer",  "GetAsyncKeyState",    "GetKeyState",
+            "GetKeyboardState",   "SDL_GetGamepadButton","SDL_GetGamepadAxis",
+            "SDL_GetJoystickButton", "SDL_GetJoystickAxis", "SDL_GetJoystickHat",
+            "SDL_GetKeyboardState", "joyGetPosEx",       "joyGetPos",
+        };
+        for (const char* w : kWatched)
+            if (_stricmp(name, w) == 0)
+                return true;
+        return false;
+    };
+
+    const auto* imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+    for (; imp->Name != 0; ++imp) {
+        const char* dll_name = reinterpret_cast<const char*>(base + imp->Name);
+        if (!imp->OriginalFirstThunk || !imp->FirstThunk)
+            continue;
+        HMODULE dep_mod = GetModuleHandleA(dll_name);
+        if (!dep_mod)
+            continue;
+        const auto* oft = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + imp->OriginalFirstThunk);
+        auto* ft = reinterpret_cast<IMAGE_THUNK_DATA64*>(const_cast<uint8_t*>(base) + imp->FirstThunk);
+        for (; oft->u1.AddressOfData != 0; ++oft, ++ft) {
+            void* cur = reinterpret_cast<void*>(ft->u1.Function);
+            if (!cur || is_allowed_input_caller(cur) || is_iat_bypass_stub_locked(cur))
+                continue;
+            void* real_fn = nullptr;
+            if (IMAGE_SNAP_BY_ORDINAL64(oft->u1.Ordinal)) {
+                const WORD ord = static_cast<WORD>(IMAGE_ORDINAL64(oft->u1.Ordinal));
+                if (ord == 100 && _strnicmp(dll_name, "xinput", 6) == 0)
+                    real_fn = reinterpret_cast<void*>(GetProcAddress(dep_mod, MAKEINTRESOURCEA(ord)));
+            } else {
+                const auto* ibn = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + oft->u1.AddressOfData);
+                const char* fn_name = reinterpret_cast<const char*>(ibn->Name);
+                if (!is_watched_fn(fn_name))
+                    continue;
+                real_fn = reinterpret_cast<void*>(GetProcAddress(dep_mod, fn_name));
+            }
+            if (!real_fn || real_fn == cur)
+                continue;
+            void** slot = reinterpret_cast<void**>(&ft->u1.Function);
+            // Reuse existing stub if Kerosene/Menyoo reclaimed or hot-reloaded this IAT slot.
+            // CRITICAL: Only refresh baked orig_addr if the previous orig_mod_fn's module was genuinely
+            // unloaded (hot-reload). If the old module is still loaded (e.g. Menyoo/Kerosene reclaimed
+            // the IAT on top of our stub and chained back to `stub`), overwriting orig_addr with `cur`
+            // creates an infinite `stub -> cur -> stub` recursion (0xC00000FD stack overflow)!
+            void* stub = nullptr;
+            bool reused = false;
+            for (GateIatBypass& existing : g_gate.iat_bypasses) {
+                if (existing.slot == slot) {
+                    stub = existing.stub;
+                    if (existing.orig_mod_fn != cur) {
+                        HMODULE old_mod = nullptr;
+                        const BOOL old_alive = GetModuleHandleExW(
+                            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(existing.orig_mod_fn), &old_mod);
+                        if (!old_alive || !old_mod) {
+                            auto* orig_ptr = reinterpret_cast<volatile LONG64*>(static_cast<uint8_t*>(stub) + 24);
+                            InterlockedExchange64(orig_ptr, static_cast<LONG64>(reinterpret_cast<uintptr_t>(cur)));
+                            FlushInstructionCache(GetCurrentProcess(), stub, 48);
+                            existing.orig_mod_fn = cur;
+                        }
+                    }
+                    reused = true;
+                    break;
+                }
+            }
+            if (!stub) {
+                stub = emit_iat_bypass_stub_locked(cur, real_fn);
+                if (!stub)
+                    continue;
+            }
+            DWORD old_prot = 0;
+            if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+                InterlockedExchangePointer(slot, stub);
+                DWORD dummy = 0;
+                VirtualProtect(slot, sizeof(void*), old_prot, &dummy);
+                if (!reused) {
+                    g_gate.iat_bypasses.push_back({slot, cur, stub});
+                    ++g_gate.bypass_cnt;
+                }
+            }
+        }
+    }
+}
+
+void remove_iat_bypasses_locked()
+{
+    for (GateIatBypass& b : g_gate.iat_bypasses) {
+        if (!b.slot)
+            continue;
+        DWORD old_prot = 0;
+        if (VirtualProtect(b.slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+            InterlockedExchangePointer(b.slot, b.orig_mod_fn);
+            DWORD dummy = 0;
+            VirtualProtect(b.slot, sizeof(void*), old_prot, &dummy);
+        }
+    }
+    g_gate.iat_bypasses.clear();
+}
+
+void remove_slot_hook_locked(GateSlotHook& h)
+{
+    if (!h.installed || !h.slot)
+        return;
+    DWORD old_prot = 0;
+    if (VirtualProtect(h.slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+        InterlockedExchangePointer(h.slot, h.orig_fn);
+        DWORD dummy = 0;
+        VirtualProtect(h.slot, sizeof(void*), old_prot, &dummy);
+    }
+    h.installed = false;
+}
+
+// ---- Detours ----
+
+DWORD filter_xinput(XInputGetStateFn orig, const char* api, void* caller, DWORD idx, void* pState)
+{
+    const DWORD rc = orig(idx, pState);
+    if (rc == ERROR_SUCCESS && pState && input_gate_active() && !is_allowed_input_caller(caller)) {
+        log_gate_block_once(api, caller);
+        std::memset(static_cast<uint8_t*>(pState) + 4, 0, 12);
+    }
+    return rc;
+}
+
+XInputGetStateFn g_orig_x14_get_state = nullptr;
+DWORD WINAPI hk_x14_get_state(DWORD idx, void* st) { return filter_xinput(g_orig_x14_get_state, "XInputGetState", _ReturnAddress(), idx, st); }
+
+XInputGetStateFn g_orig_x14_get_state_ex = nullptr;
+DWORD WINAPI hk_x14_get_state_ex(DWORD idx, void* st) { return filter_xinput(g_orig_x14_get_state_ex, "XInputGetStateEx", _ReturnAddress(), idx, st); }
+
+XInputGetStateFn g_orig_x14_raw_state = nullptr;
+DWORD WINAPI hk_x14_raw_state(DWORD idx, void* st) { return filter_xinput(g_orig_x14_raw_state, "vise_xinput_get_raw_state", _ReturnAddress(), idx, st); }
+
+XInputGetStateFn g_orig_x14_compat_state = nullptr;
+DWORD WINAPI hk_x14_compat_state(DWORD idx, void* st) { return filter_xinput(g_orig_x14_compat_state, "vise_xinput_get_compat_state", _ReturnAddress(), idx, st); }
+
+XInputGetStateFn g_orig_x910_get_state = nullptr;
+DWORD WINAPI hk_x910_get_state(DWORD idx, void* st) { return filter_xinput(g_orig_x910_get_state, "xinput9_1_0!XInputGetState", _ReturnAddress(), idx, st); }
+
+XInputGetStateFn g_orig_x13_get_state = nullptr;
+DWORD WINAPI hk_x13_get_state(DWORD idx, void* st) { return filter_xinput(g_orig_x13_get_state, "xinput1_3!XInputGetState", _ReturnAddress(), idx, st); }
+
+XInputGetStateFn g_orig_x13_get_state_ex = nullptr;
+DWORD WINAPI hk_x13_get_state_ex(DWORD idx, void* st) { return filter_xinput(g_orig_x13_get_state_ex, "xinput1_3!#100", _ReturnAddress(), idx, st); }
+
+ViceGetPadStateFn g_orig_vh_get_pad = nullptr;
+uint8_t hk_vh_get_pad(void* out)
+{
+    void* const caller = _ReturnAddress();
+    const uint8_t ok = g_orig_vh_get_pad(out);
+    if (ok && out && input_gate_active() && !is_allowed_input_caller(caller)) {
+        log_gate_block_once("ViceHook!getPadState", caller);
+        std::memset(out, 0, 12);
+    }
+    return ok;
+}
+
+GetAsyncKeyStateFn g_orig_u32_async_key = nullptr;
+SHORT WINAPI hk_u32_async_key(int vk)
+{
+    void* const caller = _ReturnAddress();
+    if (input_gate_active() && !is_allowed_input_caller(caller)) {
+        log_gate_block_once("GetAsyncKeyState", caller);
+        return 0;
+    }
+    return g_orig_u32_async_key(vk);
+}
+
+GetKeyStateFn g_orig_u32_key_state = nullptr;
+SHORT WINAPI hk_u32_key_state(int vk)
+{
+    void* const caller = _ReturnAddress();
+    if (input_gate_active() && !is_allowed_input_caller(caller)) {
+        log_gate_block_once("GetKeyState", caller);
+        return 0;
+    }
+    return g_orig_u32_key_state(vk);
+}
+
+GetKeyboardStateFn g_orig_u32_kbd_state = nullptr;
+BOOL WINAPI hk_u32_kbd_state(PBYTE ks)
+{
+    void* const caller = _ReturnAddress();
+    if (input_gate_active() && !is_allowed_input_caller(caller)) {
+        log_gate_block_once("GetKeyboardState", caller);
+        if (ks)
+            std::memset(ks, 0, 256);
+        return TRUE;
+    }
+    return g_orig_u32_kbd_state(ks);
+}
+
+GetRawInputDataFn g_orig_u32_raw_input = nullptr;
+UINT WINAPI hk_u32_raw_input(HRAWINPUT hRaw, UINT uiCmd, LPVOID pData, PUINT pcbSize, UINT cbSizeHeader)
+{
+    void* const caller = _ReturnAddress();
+    if (pData && input_gate_active() && !is_allowed_input_caller(caller)) {
+        log_gate_block_once("GetRawInputData", caller);
+        return 0;
+    }
+    const UINT rc = g_orig_u32_raw_input(hRaw, uiCmd, pData, pcbSize, cbSizeHeader);
+    if (rc != static_cast<UINT>(-1) && pData && uiCmd == RID_INPUT &&
+        rc >= sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) &&
+        g.wheel_open.load(std::memory_order_relaxed) && fg_is_self()) {
+        sniff_raw_mouse_entry(static_cast<RAWINPUT*>(pData), 1u, true);
+    }
+    return rc;
+}
+
+GetRawInputBufferFn g_orig_u32_raw_buf = nullptr;
+UINT WINAPI hk_u32_raw_buf(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeHeader)
+{
+    void* const caller = _ReturnAddress();
+    if (pData && input_gate_active() && !is_allowed_input_caller(caller)) {
+        log_gate_block_once("GetRawInputBuffer", caller);
+        return 0;
+    }
+    const UINT cap = (pData && pcbSize) ? *pcbSize : 0u;
+    const UINT rc = g_orig_u32_raw_buf(pData, pcbSize, cbSizeHeader);
+    if (rc != static_cast<UINT>(-1) && rc > 0 && pData && cap >= sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) &&
+        g.wheel_open.load(std::memory_order_relaxed) && fg_is_self()) {
+        const auto* base = reinterpret_cast<const uint8_t*>(pData);
+        const uint8_t* end = base + cap;
+        PRAWINPUT cur = pData;
+        for (UINT i = 0; i < rc; ++i) {
+            const auto* cp = reinterpret_cast<const uint8_t*>(cur);
+            if (cp < base || cp + sizeof(RAWINPUTHEADER) > end)
+                break;
+            const DWORD sz = cur->header.dwSize;
+            if (sz < sizeof(RAWINPUTHEADER) || cp + sz > end)
+                break;
+            if (sz >= sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE))
+                sniff_raw_mouse_entry(cur, 2u, true);
+            const size_t step = (static_cast<size_t>(sz) + 7u) & ~size_t{7u};
+            cur = reinterpret_cast<PRAWINPUT>(const_cast<uint8_t*>(cp + step));
+        }
+    }
+    return rc;
+}
+
+HidDGetInputReportFn g_orig_hidd_input_rep = nullptr;
+BOOLEAN WINAPI hk_hidd_input_rep(HANDLE h, PVOID buf, ULONG len)
+{
+    void* const caller = _ReturnAddress();
+    const BOOLEAN ok = g_orig_hidd_input_rep(h, buf, len);
+    if (ok && buf && input_gate_active() && !is_allowed_input_caller(caller)) {
+        uint16_t vid = 0, pid = 0;
+        lookup_or_probe_hid_handle(h, len, vid, pid, true);
+        log_gate_block_once("HidD_GetInputReport", caller);
+        neutralize_hid_report(static_cast<uint8_t*>(buf), static_cast<size_t>(len), vid, pid);
+    }
+    return ok;
+}
+
+JoyGetPosFn g_orig_mm_joy_pos = nullptr;
+UINT WINAPI hk_mm_joy_pos(UINT id, JoyInfo* ji)
+{
+    void* const caller = _ReturnAddress();
+    const UINT rc = g_orig_mm_joy_pos(id, ji);
+    if (rc == 0 && ji && input_gate_active() && !is_allowed_input_caller(caller)) {
+        log_gate_block_once("joyGetPos", caller);
+        ji->wXpos = 32768u;
+        ji->wYpos = 32768u;
+        ji->wZpos = 32768u;
+        ji->wButtons = 0u;
+    }
+    return rc;
+}
+
+JoyGetPosExFn g_orig_mm_joy_pos_ex = nullptr;
+UINT WINAPI hk_mm_joy_pos_ex(UINT id, JoyInfoEx* ji)
+{
+    void* const caller = _ReturnAddress();
+    const UINT rc = g_orig_mm_joy_pos_ex(id, ji);
+    if (rc == 0 && ji && input_gate_active() && !is_allowed_input_caller(caller)) {
+        log_gate_block_once("joyGetPosEx", caller);
+        ji->dwXpos = 32768u;
+        ji->dwYpos = 32768u;
+        ji->dwZpos = 32768u;
+        ji->dwRpos = 32768u;
+        ji->dwUpos = 32768u;
+        ji->dwVpos = 32768u;
+        ji->dwButtons = 0u;
+        ji->dwButtonNumber = 0u;
+        ji->dwPOV = 0xFFFFu;
+    }
+    return rc;
+}
+
+GetAsyncKeyStateFn g_orig_w32u_async_key = nullptr;
+SHORT WINAPI hk_w32u_async_key(int vk)
+{
+    void* const caller = _ReturnAddress();
+    if (input_gate_active() && !is_allowed_input_caller(caller)) {
+        log_gate_block_once("NtUserGetAsyncKeyState", caller);
+        return 0;
+    }
+    return g_orig_w32u_async_key(vk);
+}
+
+BOOLEAN WINAPI hk_hidd_get_attrs(HANDLE h, HidAttributes* attr)
+{
+    const BOOLEAN ok = g_orig_hidd_get_attrs(h, attr);
+    if (ok && attr)
+        record_hid_handle(h, true, attr->VendorID, attr->ProductID);
+    return ok;
+}
+
+HidDGetPpdFn g_orig_hidd_get_ppd = nullptr;
+BOOLEAN WINAPI hk_hidd_get_ppd(HANDLE h, void** ppd)
+{
+    const BOOLEAN ok = g_orig_hidd_get_ppd(h, ppd);
+    if (ok) {
+        uint16_t vid = 0, pid = 0;
+        if (!lookup_or_probe_hid_handle(h, 64, vid, pid, true))
+            record_hid_handle(h, true, 0, 0);
+    }
+    return ok;
+}
+
+void sniff_sony_hid_report(const uint8_t* buf, size_t len, uint16_t vid, uint16_t pid);
+
+ReadFileFn g_orig_kb_read_file = nullptr;
+BOOL WINAPI hk_kb_read_file(HANDLE hFile, LPVOID lpBuffer, DWORD nBytes, LPDWORD lpRead, LPOVERLAPPED lpOv)
+{
+    void* const caller = _ReturnAddress();
+    const bool blocked_caller = !is_allowed_input_caller(caller);
+    uint16_t vid = 0, pid = 0;
+    bool is_hid = false;
+    if (blocked_caller && nBytes > 0 && nBytes <= 8192) {
+        // DS4 Bluetooth caps.InputReportByteLength is 547 bytes (larger than 256!).
+        // Track OVERLAPPED reads even before the wheel opens so in-flight reads are caught on completion.
+        is_hid = lookup_or_probe_hid_handle(hFile, nBytes, vid, pid, input_gate_active());
+        if (is_hid && lpOv && lpBuffer)
+            record_pending_ov(lpOv, hFile, lpBuffer, nBytes);
+    }
+    const BOOL ok = g_orig_kb_read_file(hFile, lpBuffer, nBytes, lpRead, lpOv);
+    if (ok && is_hid && lpBuffer) {
+        size_t got = (lpRead && *lpRead > 0) ? static_cast<size_t>(*lpRead) : 0u;
+        if (got == 0 && lpOv && lpOv->InternalHigh > 0)
+            got = static_cast<size_t>(lpOv->InternalHigh);
+        if (got >= 10)
+            sniff_sony_hid_report(static_cast<const uint8_t*>(lpBuffer), got, vid, pid);
+        if (input_gate_active()) {
+            if (got == 0)
+                got = static_cast<size_t>(nBytes);
+            log_gate_block_once("HID ReadFile", caller);
+            neutralize_hid_report(static_cast<uint8_t*>(lpBuffer), got, vid, pid);
+        }
+    }
+    return ok;
+}
+
+GetOverlappedResultFn g_orig_kb_get_ov = nullptr;
+BOOL WINAPI hk_kb_get_ov(HANDLE hFile, LPOVERLAPPED lpOv, LPDWORD lpTransferred, BOOL bWait)
+{
+    void* const caller = _ReturnAddress();
+    const BOOL ok = g_orig_kb_get_ov(hFile, lpOv, lpTransferred, bWait);
+    if (ok && lpOv && !is_allowed_input_caller(caller)) {
+        HANDLE rec_h = nullptr;
+        uint8_t* rec_buf = nullptr;
+        DWORD rec_cap = 0;
+        if (consume_pending_ov(lpOv, rec_h, rec_buf, rec_cap) && rec_buf) {
+            uint16_t vid = 0, pid = 0;
+            lookup_or_probe_hid_handle(rec_h ? rec_h : hFile, rec_cap, vid, pid, false);
+            const size_t got = (lpTransferred && *lpTransferred > 0) ? static_cast<size_t>(*lpTransferred) : static_cast<size_t>(rec_cap);
+            if (got >= 10)
+                sniff_sony_hid_report(rec_buf, got, vid, pid);
+            if (input_gate_active()) {
+                log_gate_block_once("HID GetOverlappedResult", caller);
+                neutralize_hid_report(rec_buf, got, vid, pid);
+            }
+        }
+    }
+    return ok;
+}
+
+GetOverlappedResultExFn g_orig_kb_get_ov_ex = nullptr;
+BOOL WINAPI hk_kb_get_ov_ex(HANDLE hFile, LPOVERLAPPED lpOv, LPDWORD lpTransferred, DWORD dwMs, BOOL bAlert)
+{
+    void* const caller = _ReturnAddress();
+    const BOOL ok = g_orig_kb_get_ov_ex(hFile, lpOv, lpTransferred, dwMs, bAlert);
+    if (ok && lpOv && !is_allowed_input_caller(caller)) {
+        HANDLE rec_h = nullptr;
+        uint8_t* rec_buf = nullptr;
+        DWORD rec_cap = 0;
+        if (consume_pending_ov(lpOv, rec_h, rec_buf, rec_cap) && rec_buf) {
+            uint16_t vid = 0, pid = 0;
+            lookup_or_probe_hid_handle(rec_h ? rec_h : hFile, rec_cap, vid, pid, false);
+            const size_t got = (lpTransferred && *lpTransferred > 0) ? static_cast<size_t>(*lpTransferred) : static_cast<size_t>(rec_cap);
+            if (got >= 10)
+                sniff_sony_hid_report(rec_buf, got, vid, pid);
+            if (input_gate_active()) {
+                log_gate_block_once("HID GetOverlappedResultEx", caller);
+                neutralize_hid_report(rec_buf, got, vid, pid);
+            }
+        }
+    }
+    return ok;
+}
+
+NtReadFileFn g_orig_nt_read_file = nullptr;
+LONG NTAPI hk_nt_read_file(HANDLE hFile, HANDLE hEvent, void* apc, void* apcCtx, NtIoStatusBlock* iosb,
+                           void* buf, ULONG len, LARGE_INTEGER* off, PULONG key)
+{
+    void* const caller = _ReturnAddress();
+    const LONG st = g_orig_nt_read_file(hFile, hEvent, apc, apcCtx, iosb, buf, len, off, key);
+    if (st == 0 && buf && len > 0 && len <= 8192 && !is_allowed_input_caller(caller)) {
+        uint16_t vid = 0, pid = 0;
+        if (lookup_or_probe_hid_handle(hFile, len, vid, pid, input_gate_active())) {
+            const size_t got = (iosb && iosb->Information > 0) ? static_cast<size_t>(iosb->Information) : static_cast<size_t>(len);
+            if (got >= 10)
+                sniff_sony_hid_report(static_cast<const uint8_t*>(buf), got, vid, pid);
+            if (input_gate_active()) {
+                log_gate_block_once("HID NtReadFile", caller);
+                neutralize_hid_report(static_cast<uint8_t*>(buf), got, vid, pid);
+            }
+        }
+    }
+    return st;
+}
+
+HidPGetUsagesFn g_orig_hid_usages = nullptr;
+LONG WINAPI hk_hid_usages(int rt, uint16_t page, uint16_t lc, uint16_t* list, uint32_t* len, void* ppd, char* rep, uint32_t rlen)
+{
+    void* const caller = _ReturnAddress();
+    if (input_gate_active() && !is_allowed_input_caller(caller)) {
+        log_gate_block_once("HidP_GetUsages", caller);
+        if (len)
+            *len = 0;
+        return 0x00110000L; // HIDP_STATUS_SUCCESS (0 buttons pressed)
+    }
+    return g_orig_hid_usages(rt, page, lc, list, len, ppd, rep, rlen);
+}
+
+HidPGetUsageValueFn g_orig_hid_usage_val = nullptr;
+LONG WINAPI hk_hid_usage_val(int rt, uint16_t page, uint16_t lc, uint16_t usage, uint32_t* val, void* ppd, char* rep, uint32_t rlen)
+{
+    void* const caller = _ReturnAddress();
+    if (input_gate_active() && !is_allowed_input_caller(caller)) {
+        log_gate_block_once("HidP_GetUsageValue", caller);
+        if (val)
+            *val = (page == 0x01u && usage == 0x39u) ? 8u : 0u;
+        return static_cast<LONG>(0xC0110004u); // HIDP_STATUS_USAGE_NOT_FOUND
+    }
+    return g_orig_hid_usage_val(rt, page, lc, usage, val, ppd, rep, rlen);
+}
+
+SdlGpBtnFn g_orig_sdl_gp_btn = nullptr;
+SdlGpBtnFn g_direct_sdl_gp_btn = nullptr;
+uint8_t hk_sdl_gp_btn(void* gp, int btn)
+{
+    void* const caller = _ReturnAddress();
+    if (input_gate_active()) {
+        if (!is_allowed_input_caller(caller)) {
+            log_gate_block_once("SDL_GetGamepadButton", caller);
+            return 0;
+        }
+        if (g_direct_sdl_gp_btn)
+            return g_direct_sdl_gp_btn(gp, btn);
+    }
+    return g_orig_sdl_gp_btn(gp, btn);
+}
+
+SdlGpAxisFn g_orig_sdl_gp_axis = nullptr;
+SdlGpAxisFn g_direct_sdl_gp_axis = nullptr;
+int16_t hk_sdl_gp_axis(void* gp, int axis)
+{
+    void* const caller = _ReturnAddress();
+    if (input_gate_active()) {
+        if (!is_allowed_input_caller(caller)) {
+            log_gate_block_once("SDL_GetGamepadAxis", caller);
+            return 0;
+        }
+        if (g_direct_sdl_gp_axis)
+            return g_direct_sdl_gp_axis(gp, axis);
+    }
+    return g_orig_sdl_gp_axis(gp, axis);
+}
+
+SdlJoyBtnFn g_orig_sdl_joy_btn = nullptr;
+SdlJoyBtnFn g_direct_sdl_joy_btn = nullptr;
+uint8_t hk_sdl_joy_btn(void* joy, int btn)
+{
+    void* const caller = _ReturnAddress();
+    if (input_gate_active()) {
+        if (!is_allowed_input_caller(caller)) {
+            log_gate_block_once("SDL_GetJoystickButton", caller);
+            return 0;
+        }
+        if (g_direct_sdl_joy_btn)
+            return g_direct_sdl_joy_btn(joy, btn);
+    }
+    return g_orig_sdl_joy_btn(joy, btn);
+}
+
+SdlJoyAxisFn g_orig_sdl_joy_axis = nullptr;
+SdlJoyAxisFn g_direct_sdl_joy_axis = nullptr;
+int16_t hk_sdl_joy_axis(void* joy, int axis)
+{
+    void* const caller = _ReturnAddress();
+    if (input_gate_active()) {
+        if (!is_allowed_input_caller(caller)) {
+            log_gate_block_once("SDL_GetJoystickAxis", caller);
+            return 0;
+        }
+        if (g_direct_sdl_joy_axis)
+            return g_direct_sdl_joy_axis(joy, axis);
+    }
+    return g_orig_sdl_joy_axis(joy, axis);
+}
+
+SdlJoyHatFn g_orig_sdl_joy_hat = nullptr;
+SdlJoyHatFn g_direct_sdl_joy_hat = nullptr;
+uint8_t hk_sdl_joy_hat(void* joy, int hat)
+{
+    void* const caller = _ReturnAddress();
+    if (input_gate_active()) {
+        if (!is_allowed_input_caller(caller)) {
+            log_gate_block_once("SDL_GetJoystickHat", caller);
+            return 0;
+        }
+        if (g_direct_sdl_joy_hat)
+            return g_direct_sdl_joy_hat(joy, hat);
+    }
+    return g_orig_sdl_joy_hat(joy, hat);
+}
+
+SdlKbdStateFn g_orig_sdl_kbd_state = nullptr;
+SdlKbdStateFn g_direct_sdl_kbd_state = nullptr;
+const uint8_t* hk_sdl_kbd_state(int* numkeys)
+{
+    static const uint8_t kZeroKeys[512]{};
+    void* const caller = _ReturnAddress();
+    if (input_gate_active()) {
+        if (!is_allowed_input_caller(caller)) {
+            log_gate_block_once("SDL_GetKeyboardState", caller);
+            if (numkeys)
+                *numkeys = 512;
+            return kZeroKeys;
+        }
+        if (g_direct_sdl_kbd_state)
+            return g_direct_sdl_kbd_state(numkeys);
+    }
+    return g_orig_sdl_kbd_state(numkeys);
+}
+
+void install_input_gate_hooks()
+{
+    std::lock_guard lk(g_gate.mtx);
+    refresh_allowlist_locked();
+    const int before = g_gate.hooked_cnt;
+    const int before_bp = g_gate.bypass_cnt;
+
+    if (HMODULE m = GetModuleHandleW(L"xinput1_4.dll")) {
+        install_near_hook_locked(g_gate.x14_get_state, reinterpret_cast<void*>(GetProcAddress(m, "XInputGetState")),
+                                 reinterpret_cast<void*>(&hk_x14_get_state), reinterpret_cast<void**>(&g_orig_x14_get_state));
+        install_near_hook_locked(g_gate.x14_get_state_ex, reinterpret_cast<void*>(GetProcAddress(m, MAKEINTRESOURCEA(100))),
+                                 reinterpret_cast<void*>(&hk_x14_get_state_ex), reinterpret_cast<void**>(&g_orig_x14_get_state_ex));
+        install_near_hook_locked(g_gate.x14_raw_state, reinterpret_cast<void*>(GetProcAddress(m, "vise_xinput_get_raw_state")),
+                                 reinterpret_cast<void*>(&hk_x14_raw_state), reinterpret_cast<void**>(&g_orig_x14_raw_state));
+        install_near_hook_locked(g_gate.x14_compat_state, reinterpret_cast<void*>(GetProcAddress(m, "vise_xinput_get_compat_state")),
+                                 reinterpret_cast<void*>(&hk_x14_compat_state), reinterpret_cast<void**>(&g_orig_x14_compat_state));
+    }
+    if (HMODULE m = GetModuleHandleW(L"xinput9_1_0.dll")) {
+        install_near_hook_locked(g_gate.x910_get_state, reinterpret_cast<void*>(GetProcAddress(m, "XInputGetState")),
+                                 reinterpret_cast<void*>(&hk_x910_get_state), reinterpret_cast<void**>(&g_orig_x910_get_state));
+    }
+    if (HMODULE m = GetModuleHandleW(L"xinput1_3.dll")) {
+        install_near_hook_locked(g_gate.x13_get_state, reinterpret_cast<void*>(GetProcAddress(m, "XInputGetState")),
+                                 reinterpret_cast<void*>(&hk_x13_get_state), reinterpret_cast<void**>(&g_orig_x13_get_state));
+        install_near_hook_locked(g_gate.x13_get_state_ex, reinterpret_cast<void*>(GetProcAddress(m, MAKEINTRESOURCEA(100))),
+                                 reinterpret_cast<void*>(&hk_x13_get_state_ex), reinterpret_cast<void**>(&g_orig_x13_get_state_ex));
+    }
+    if (HMODULE m = GetModuleHandleW(L"ViceHook.dll")) {
+        install_near_hook_locked(g_gate.vh_get_pad, reinterpret_cast<void*>(GetProcAddress(m, "getPadState")),
+                                 reinterpret_cast<void*>(&hk_vh_get_pad), reinterpret_cast<void**>(&g_orig_vh_get_pad));
+    }
+    if (HMODULE m = GetModuleHandleW(L"user32.dll")) {
+        install_near_hook_locked(g_gate.u32_async_key, reinterpret_cast<void*>(GetProcAddress(m, "GetAsyncKeyState")),
+                                 reinterpret_cast<void*>(&hk_u32_async_key), reinterpret_cast<void**>(&g_orig_u32_async_key));
+        install_near_hook_locked(g_gate.u32_key_state, reinterpret_cast<void*>(GetProcAddress(m, "GetKeyState")),
+                                 reinterpret_cast<void*>(&hk_u32_key_state), reinterpret_cast<void**>(&g_orig_u32_key_state));
+        install_slot_hook_locked(g_gate.u32_kbd_state, nullptr, reinterpret_cast<void*>(GetProcAddress(m, "GetKeyboardState")),
+                                 reinterpret_cast<void*>(&hk_u32_kbd_state), reinterpret_cast<void**>(&g_orig_u32_kbd_state));
+        install_slot_hook_locked(g_gate.u32_raw_input, nullptr, reinterpret_cast<void*>(GetProcAddress(m, "GetRawInputData")),
+                                 reinterpret_cast<void*>(&hk_u32_raw_input), reinterpret_cast<void**>(&g_orig_u32_raw_input));
+        install_near_hook_locked(g_gate.u32_raw_buf, reinterpret_cast<void*>(GetProcAddress(m, "GetRawInputBuffer")),
+                                 reinterpret_cast<void*>(&hk_u32_raw_buf), reinterpret_cast<void**>(&g_orig_u32_raw_buf));
+    }
+    if (HMODULE m = GetModuleHandleW(L"win32u.dll")) {
+        install_near_hook_locked(g_gate.w32u_async_key, reinterpret_cast<void*>(GetProcAddress(m, "NtUserGetAsyncKeyState")),
+                                 reinterpret_cast<void*>(&hk_w32u_async_key), reinterpret_cast<void**>(&g_orig_w32u_async_key));
+    }
+    if (HMODULE m = GetModuleHandleW(L"hid.dll")) {
+        install_near_hook_locked(g_gate.hid_usages, reinterpret_cast<void*>(GetProcAddress(m, "HidP_GetUsages")),
+                                 reinterpret_cast<void*>(&hk_hid_usages), reinterpret_cast<void**>(&g_orig_hid_usages));
+        install_near_hook_locked(g_gate.hid_usage_val, reinterpret_cast<void*>(GetProcAddress(m, "HidP_GetUsageValue")),
+                                 reinterpret_cast<void*>(&hk_hid_usage_val), reinterpret_cast<void**>(&g_orig_hid_usage_val));
+        install_near_hook_locked(g_gate.hidd_get_attrs, reinterpret_cast<void*>(GetProcAddress(m, "HidD_GetAttributes")),
+                                 reinterpret_cast<void*>(&hk_hidd_get_attrs), reinterpret_cast<void**>(&g_orig_hidd_get_attrs));
+        install_near_hook_locked(g_gate.hidd_get_ppd, reinterpret_cast<void*>(GetProcAddress(m, "HidD_GetPreparsedData")),
+                                 reinterpret_cast<void*>(&hk_hidd_get_ppd), reinterpret_cast<void**>(&g_orig_hidd_get_ppd));
+        install_near_hook_locked(g_gate.hidd_input_rep, reinterpret_cast<void*>(GetProcAddress(m, "HidD_GetInputReport")),
+                                 reinterpret_cast<void*>(&hk_hidd_input_rep), reinterpret_cast<void**>(&g_orig_hidd_input_rep));
+    }
+    if (HMODULE m = GetModuleHandleW(L"winmm.dll")) {
+        install_near_hook_locked(g_gate.mm_joy_pos, reinterpret_cast<void*>(GetProcAddress(m, "joyGetPos")),
+                                 reinterpret_cast<void*>(&hk_mm_joy_pos), reinterpret_cast<void**>(&g_orig_mm_joy_pos));
+        install_near_hook_locked(g_gate.mm_joy_pos_ex, reinterpret_cast<void*>(GetProcAddress(m, "joyGetPosEx")),
+                                 reinterpret_cast<void*>(&hk_mm_joy_pos_ex), reinterpret_cast<void**>(&g_orig_mm_joy_pos_ex));
+    }
+    if (HMODULE m = GetModuleHandleW(L"kernelbase.dll")) {
+        install_near_hook_locked(g_gate.kb_read_file, reinterpret_cast<void*>(GetProcAddress(m, "ReadFile")),
+                                 reinterpret_cast<void*>(&hk_kb_read_file), reinterpret_cast<void**>(&g_orig_kb_read_file));
+        install_near_hook_locked(g_gate.kb_get_ov, reinterpret_cast<void*>(GetProcAddress(m, "GetOverlappedResult")),
+                                 reinterpret_cast<void*>(&hk_kb_get_ov), reinterpret_cast<void**>(&g_orig_kb_get_ov));
+        install_near_hook_locked(g_gate.kb_get_ov_ex, reinterpret_cast<void*>(GetProcAddress(m, "GetOverlappedResultEx")),
+                                 reinterpret_cast<void*>(&hk_kb_get_ov_ex), reinterpret_cast<void**>(&g_orig_kb_get_ov_ex));
+    }
+    if (HMODULE m = GetModuleHandleW(L"ntdll.dll")) {
+        install_near_hook_locked(g_gate.nt_read_file, reinterpret_cast<void*>(GetProcAddress(m, "NtReadFile")),
+                                 reinterpret_cast<void*>(&hk_nt_read_file), reinterpret_cast<void**>(&g_orig_nt_read_file));
+    }
+    if (HMODULE m = GetModuleHandleW(L"SDL3.dll")) {
+        install_slot_hook_locked(g_gate.sdl_gp_btn, m, reinterpret_cast<void*>(GetProcAddress(m, "SDL_GetGamepadButton")),
+                                 reinterpret_cast<void*>(&hk_sdl_gp_btn), reinterpret_cast<void**>(&g_orig_sdl_gp_btn),
+                                 reinterpret_cast<void**>(&g_direct_sdl_gp_btn));
+        install_slot_hook_locked(g_gate.sdl_gp_axis, m, reinterpret_cast<void*>(GetProcAddress(m, "SDL_GetGamepadAxis")),
+                                 reinterpret_cast<void*>(&hk_sdl_gp_axis), reinterpret_cast<void**>(&g_orig_sdl_gp_axis),
+                                 reinterpret_cast<void**>(&g_direct_sdl_gp_axis));
+        install_slot_hook_locked(g_gate.sdl_joy_btn, m, reinterpret_cast<void*>(GetProcAddress(m, "SDL_GetJoystickButton")),
+                                 reinterpret_cast<void*>(&hk_sdl_joy_btn), reinterpret_cast<void**>(&g_orig_sdl_joy_btn),
+                                 reinterpret_cast<void**>(&g_direct_sdl_joy_btn));
+        install_slot_hook_locked(g_gate.sdl_joy_axis, m, reinterpret_cast<void*>(GetProcAddress(m, "SDL_GetJoystickAxis")),
+                                 reinterpret_cast<void*>(&hk_sdl_joy_axis), reinterpret_cast<void**>(&g_orig_sdl_joy_axis),
+                                 reinterpret_cast<void**>(&g_direct_sdl_joy_axis));
+        install_slot_hook_locked(g_gate.sdl_joy_hat, m, reinterpret_cast<void*>(GetProcAddress(m, "SDL_GetJoystickHat")),
+                                 reinterpret_cast<void*>(&hk_sdl_joy_hat), reinterpret_cast<void**>(&g_orig_sdl_joy_hat),
+                                 reinterpret_cast<void**>(&g_direct_sdl_joy_hat));
+        install_slot_hook_locked(g_gate.sdl_kbd_state, m, reinterpret_cast<void*>(GetProcAddress(m, "SDL_GetKeyboardState")),
+                                 reinterpret_cast<void*>(&hk_sdl_kbd_state), reinterpret_cast<void**>(&g_orig_sdl_kbd_state),
+                                 reinterpret_cast<void**>(&g_direct_sdl_kbd_state));
+    }
+
+    // Wrap any hijacked IAT input entries in main exe (vodka.exe) & SDL3.dll (e.g. Menyoo snooping)
+    install_host_iat_bypasses_for_module_locked(GetModuleHandleW(nullptr));
+    install_host_iat_bypasses_for_module_locked(GetModuleHandleW(L"SDL3.dll"));
+
+    if (!g_gate.logged_once || g_gate.hooked_cnt != before || g_gate.bypass_cnt != before_bp) {
+        g_gate.logged_once = true;
+        plog(VISE_LOG_INFO, "vi-emotes-pose: universal mod input gate ready (%d hooks, %d iat bypasses, %d allowed modules)",
+             g_gate.hooked_cnt, g_gate.bypass_cnt, g_gate.allow_cnt.load(std::memory_order_relaxed));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct SDL3 + XInput hardware gamepad bridge (PS4/PS5 DualShock/DualSense + Xbox)
+// Reads physical buttons directly from SDL3.dll (used by larp-znver5.exe) and
+// XInput, unaffected by vise-menu or GTA PAD:: control disabling, and pushes
+// the 16-bit button bitmask to vi_emotes.luau only on state transitions.
+// ---------------------------------------------------------------------------
+
+enum PadBit : uint32_t {
+    kPadDpadUp    = 1u << 0,
+    kPadDpadDown  = 1u << 1,
+    kPadDpadLeft  = 1u << 2,
+    kPadDpadRight = 1u << 3,
+    kPadA         = 1u << 4,  // Cross / A
+    kPadB         = 1u << 5,  // Circle / B
+    kPadX         = 1u << 6,  // Square / X
+    kPadY         = 1u << 7,  // Triangle / Y
+    kPadLB        = 1u << 8,  // L1 / LB
+    kPadRB        = 1u << 9,  // R1 / RB
+    kPadLT        = 1u << 10, // L2 / LT
+    kPadRT        = 1u << 11, // R2 / RT
+    kPadLS        = 1u << 12, // L3 / LS
+    kPadRS        = 1u << 13, // R3 / RS
+    kPadBack      = 1u << 14, // Share / View
+    kPadTouchpad  = 1u << 15, // Touchpad click
+};
+
+struct RawXInputGamepad {
+    WORD wButtons;
+    BYTE bLeftTrigger;
+    BYTE bRightTrigger;
+    SHORT sThumbLX;
+    SHORT sThumbLY;
+    SHORT sThumbRX;
+    SHORT sThumbRY;
+};
+
+struct RawXInputState {
+    DWORD dwPacketNumber;
+    RawXInputGamepad Gamepad;
+};
+
+struct PadBridge {
+    using SdlWasInitFn = uint32_t(__cdecl*)(uint32_t);
+    using SdlGetGamepadsFn = uint32_t*(__cdecl*)(int*);
+    using SdlGetGamepadFromIdFn = void*(__cdecl*)(uint32_t);
+    using SdlOpenGamepadFn = void*(__cdecl*)(uint32_t);
+    using SdlCloseGamepadFn = void(__cdecl*)(void*);
+    using SdlLockJoysticksFn = void(__cdecl*)();
+    using SdlUnlockJoysticksFn = void(__cdecl*)();
+    using SdlFreeFn = void(__cdecl*)(void*);
+
+    HMODULE sdl_mod = nullptr;
+    SdlWasInitFn sdl_was_init = nullptr;
+    SdlGetGamepadsFn sdl_get_gamepads = nullptr;
+    SdlGetGamepadFromIdFn sdl_get_gp_from_id = nullptr;
+    SdlOpenGamepadFn sdl_open_gp = nullptr;
+    SdlCloseGamepadFn sdl_close_gp = nullptr;
+    SdlGpBtnFn sdl_get_btn = nullptr;
+    SdlGpAxisFn sdl_get_axis = nullptr;
+    SdlLockJoysticksFn sdl_lock = nullptr;
+    SdlUnlockJoysticksFn sdl_unlock = nullptr;
+    SdlFreeFn sdl_free = nullptr;
+
+    uint32_t owned_id = 0;
+    void* owned_gp = nullptr;
+
+    bool logged_ready = false;
+    int diag_logs = 0;
+    double diag_t = 0.0;
+    uint32_t dbg_was_init = 0;
+    int dbg_count = -1;
+    bool dbg_gp_null = false;
+    bool synced_once = false;
+    bool last_has = false;
+    uint32_t last_mask = 0;
+    double probe_t = 0.0;
+    std::atomic<uint32_t> hid_mask{0};
+    std::atomic<uint64_t> hid_last_ms{0};
+    bool hid_was_live = false;
+    int hid_logs = 0;
+};
+
+PadBridge g_pad;
+
+void sniff_sony_hid_report(const uint8_t* buf, size_t len, uint16_t vid, uint16_t pid)
+{
+    if (!buf || len < 10)
+        return;
+    const bool is_sony = (vid == 0x054Cu);
+    const bool is_dualsense = is_sony && (pid == 0x0CE6u || pid == 0x0DF2u);
+    const uint8_t rid = buf[0];
+    size_t off = 0;
+    if (is_dualsense && rid == 0x31u && len >= 12) {
+        off = 9; // DualSense Bluetooth report 0x31
+    } else if (is_dualsense && rid == 0x01u && len >= 11) {
+        off = 8; // DualSense USB report 0x01
+    } else if ((is_sony || rid == 0x11u) && rid == 0x11u && len >= 12) {
+        off = 7; // DualShock 4 Bluetooth extended report 0x11
+    } else if (is_sony && rid == 0x01u && len >= 10) {
+        off = 5; // DualShock 4 USB / basic report 0x01
+    } else {
+        return;
+    }
+    const uint8_t b0 = buf[off];
+    const uint8_t b1 = buf[off + 1];
+    const uint8_t b2 = buf[off + 2];
+    const uint8_t hat = b0 & 0x0Fu;
+    uint32_t m = 0;
+    if (hat == 0 || hat == 1 || hat == 7) m |= kPadDpadUp;
+    if (hat == 1 || hat == 2 || hat == 3) m |= kPadDpadRight;
+    if (hat == 3 || hat == 4 || hat == 5) m |= kPadDpadDown;
+    if (hat == 5 || hat == 6 || hat == 7) m |= kPadDpadLeft;
+    if (b0 & 0x10u) m |= kPadX;        // Square
+    if (b0 & 0x20u) m |= kPadA;        // Cross
+    if (b0 & 0x40u) m |= kPadB;        // Circle
+    if (b0 & 0x80u) m |= kPadY;        // Triangle
+    if (b1 & 0x01u) m |= kPadLB;       // L1
+    if (b1 & 0x02u) m |= kPadRB;       // R1
+    if (b1 & 0x04u) m |= kPadLT;       // L2
+    if (b1 & 0x08u) m |= kPadRT;       // R2
+    if (b1 & 0x10u) m |= kPadBack;     // Share / Create
+    if (b1 & 0x40u) m |= kPadLS;       // L3
+    if (b1 & 0x80u) m |= kPadRS;       // R3
+    if (b2 & 0x02u) m |= kPadTouchpad; // Touchpad click
+    g_pad.hid_mask.store(m, std::memory_order_release);
+    g_pad.hid_last_ms.store(GetTickCount64(), std::memory_order_release);
+}
+
+void resolve_sdl3_pad_api()
+{
+    HMODULE mod = GetModuleHandleW(L"SDL3.dll");
+    if (!mod || mod == g_pad.sdl_mod)
+        return;
+    g_pad.sdl_mod = mod;
+    g_pad.sdl_was_init = reinterpret_cast<PadBridge::SdlWasInitFn>(GetProcAddress(mod, "SDL_WasInit"));
+    g_pad.sdl_get_gamepads = reinterpret_cast<PadBridge::SdlGetGamepadsFn>(GetProcAddress(mod, "SDL_GetGamepads"));
+    g_pad.sdl_get_gp_from_id = reinterpret_cast<PadBridge::SdlGetGamepadFromIdFn>(GetProcAddress(mod, "SDL_GetGamepadFromID"));
+    g_pad.sdl_open_gp = reinterpret_cast<PadBridge::SdlOpenGamepadFn>(GetProcAddress(mod, "SDL_OpenGamepad"));
+    g_pad.sdl_close_gp = reinterpret_cast<PadBridge::SdlCloseGamepadFn>(GetProcAddress(mod, "SDL_CloseGamepad"));
+    g_pad.sdl_get_btn = reinterpret_cast<SdlGpBtnFn>(GetProcAddress(mod, "SDL_GetGamepadButton"));
+    g_pad.sdl_get_axis = reinterpret_cast<SdlGpAxisFn>(GetProcAddress(mod, "SDL_GetGamepadAxis"));
+    g_pad.sdl_lock = reinterpret_cast<PadBridge::SdlLockJoysticksFn>(GetProcAddress(mod, "SDL_LockJoysticks"));
+    g_pad.sdl_unlock = reinterpret_cast<PadBridge::SdlUnlockJoysticksFn>(GetProcAddress(mod, "SDL_UnlockJoysticks"));
+    g_pad.sdl_free = reinterpret_cast<PadBridge::SdlFreeFn>(GetProcAddress(mod, "SDL_free"));
+}
+
+void reset_pad_bridge_sync()
+{
+    g_pad.synced_once = false;
+}
+
+uint32_t read_sdl3_pad(bool& found)
+{
+    found = false;
+    g_pad.dbg_was_init = 0;
+    g_pad.dbg_count = -1;
+    g_pad.dbg_gp_null = false;
+    SdlGpBtnFn get_btn = g_direct_sdl_gp_btn ? g_direct_sdl_gp_btn
+                       : (g_orig_sdl_gp_btn ? g_orig_sdl_gp_btn : g_pad.sdl_get_btn);
+    SdlGpAxisFn get_axis = g_direct_sdl_gp_axis ? g_direct_sdl_gp_axis
+                         : (g_orig_sdl_gp_axis ? g_orig_sdl_gp_axis : g_pad.sdl_get_axis);
+    if (!g_pad.sdl_get_gamepads || !get_btn || !get_axis || !g_pad.sdl_free)
+        return 0;
+    constexpr uint32_t kSdlInitPadOrJoy = 0x00002200u; // SDL_INIT_GAMEPAD | SDL_INIT_JOYSTICK
+    if (g_pad.sdl_was_init) {
+        g_pad.dbg_was_init = g_pad.sdl_was_init(kSdlInitPadOrJoy);
+        if ((g_pad.dbg_was_init & kSdlInitPadOrJoy) == 0)
+            return 0;
+    }
+
+    int count = 0;
+    uint32_t* ids = g_pad.sdl_get_gamepads(&count);
+    g_pad.dbg_count = count;
+    if (!ids || count <= 0) {
+        if (ids)
+            g_pad.sdl_free(ids);
+        if (g_pad.owned_gp && g_pad.sdl_close_gp) {
+            g_pad.sdl_close_gp(g_pad.owned_gp);
+            g_pad.owned_gp = nullptr;
+            g_pad.owned_id = 0;
+        }
+        return 0;
+    }
+
+    uint32_t mask = 0;
+    uint32_t need_open_id = 0;
+    bool owned_still_present = false;
+    if (g_pad.sdl_lock)
+        g_pad.sdl_lock();
+    for (int i = 0; i < count; ++i) {
+        const uint32_t id = ids[i];
+        if (id == g_pad.owned_id)
+            owned_still_present = true;
+        void* gp = g_pad.sdl_get_gp_from_id ? g_pad.sdl_get_gp_from_id(id) : nullptr;
+        if (!gp && id == g_pad.owned_id)
+            gp = g_pad.owned_gp;
+        if (!gp) {
+            g_pad.dbg_gp_null = true;
+            if (need_open_id == 0)
+                need_open_id = id;
+            continue;
+        }
+        found = true;
+        if (get_btn(gp, 11)) mask |= kPadDpadUp;
+        if (get_btn(gp, 12)) mask |= kPadDpadDown;
+        if (get_btn(gp, 13)) mask |= kPadDpadLeft;
+        if (get_btn(gp, 14)) mask |= kPadDpadRight;
+        if (get_btn(gp, 0))  mask |= kPadA;
+        if (get_btn(gp, 1))  mask |= kPadB;
+        if (get_btn(gp, 2))  mask |= kPadX;
+        if (get_btn(gp, 3))  mask |= kPadY;
+        if (get_btn(gp, 9))  mask |= kPadLB;
+        if (get_btn(gp, 10)) mask |= kPadRB;
+        if (get_btn(gp, 7))  mask |= kPadLS;
+        if (get_btn(gp, 8))  mask |= kPadRS;
+        if (get_btn(gp, 4))  mask |= kPadBack;
+        if (get_btn(gp, 20)) mask |= kPadTouchpad;
+        if (get_axis(gp, 4) > 12000) mask |= kPadLT;
+        if (get_axis(gp, 5) > 12000) mask |= kPadRT;
+    }
+    if (g_pad.sdl_unlock)
+        g_pad.sdl_unlock();
+    g_pad.sdl_free(ids);
+
+    if (g_pad.owned_gp && !owned_still_present && g_pad.sdl_close_gp) {
+        g_pad.sdl_close_gp(g_pad.owned_gp);
+        g_pad.owned_gp = nullptr;
+        g_pad.owned_id = 0;
+    }
+    if (!found && need_open_id != 0 && !g_pad.owned_gp && g_pad.sdl_open_gp) {
+        void* gp = g_pad.sdl_open_gp(need_open_id);
+        if (gp) {
+            g_pad.owned_id = need_open_id;
+            g_pad.owned_gp = gp;
+        }
+    }
+    return mask;
+}
+
+uint32_t read_xinput_pad(bool& found)
+{
+    found = false;
+    XInputGetStateFn fn = g_orig_x14_get_state ? g_orig_x14_get_state
+                        : (g_orig_x910_get_state ? g_orig_x910_get_state : g_orig_x13_get_state);
+    if (!fn) {
+        HMODULE xm = GetModuleHandleW(L"xinput1_4.dll");
+        if (!xm)
+            xm = GetModuleHandleW(L"xinput9_1_0.dll");
+        if (!xm)
+            xm = GetModuleHandleW(L"xinput1_3.dll");
+        if (xm)
+            fn = reinterpret_cast<XInputGetStateFn>(GetProcAddress(xm, "XInputGetState"));
+    }
+    if (!fn)
+        return 0;
+
+    uint32_t mask = 0;
+    for (DWORD i = 0; i < 4; ++i) {
+        RawXInputState st{};
+        if (fn(i, &st) != ERROR_SUCCESS)
+            continue;
+        found = true;
+        const WORD b = st.Gamepad.wButtons;
+        if (b & 0x0001) mask |= kPadDpadUp;
+        if (b & 0x0002) mask |= kPadDpadDown;
+        if (b & 0x0004) mask |= kPadDpadLeft;
+        if (b & 0x0008) mask |= kPadDpadRight;
+        if (b & 0x1000) mask |= kPadA;
+        if (b & 0x2000) mask |= kPadB;
+        if (b & 0x4000) mask |= kPadX;
+        if (b & 0x8000) mask |= kPadY;
+        if (b & 0x0100) mask |= kPadLB;
+        if (b & 0x0200) mask |= kPadRB;
+        if (b & 0x0040) mask |= kPadLS;
+        if (b & 0x0080) mask |= kPadRS;
+        if (b & 0x0020) mask |= kPadBack;
+        if (st.Gamepad.bLeftTrigger > 90)  mask |= kPadLT;
+        if (st.Gamepad.bRightTrigger > 90) mask |= kPadRT;
+    }
+    return mask;
+}
+
+void poll_pad_bridge(double dt)
+{
+    g_pad.probe_t += dt;
+    if (!g_pad.sdl_mod && g_pad.probe_t >= 0.5) {
+        g_pad.probe_t = 0.0;
+        resolve_sdl3_pad_api();
+    }
+    bool sdl_has = false;
+    bool xi_has = false;
+    const uint32_t sdl_mask = read_sdl3_pad(sdl_has);
+    const uint32_t xi_mask = read_xinput_pad(xi_has);
+    const uint64_t hms = g_pad.hid_last_ms.load(std::memory_order_acquire);
+    // v1.0.51: the HID mask is sniffed from another mod's own reads (Menyoo); those can stop at any
+    // moment (they did as soon as the wheel opened), which froze the pad state for 5 s: the first wheel
+    // ignored L1/R1 and stayed open. A report every 250 ms or the PAD:: fallback takes over at once.
+    const bool hid_has = (hms != 0) && (GetTickCount64() - hms < 250u);
+    if (hid_has != g_pad.hid_was_live && g_pad.hid_logs < 6) {
+        ++g_pad.hid_logs;
+        plog(VISE_LOG_INFO, "vi-emotes-pose: pad bridge hid %s", hid_has ? "live" : "stale (PAD:: fallback)");
+    }
+    g_pad.hid_was_live = hid_has;
+    const uint32_t hid_mask = hid_has ? g_pad.hid_mask.load(std::memory_order_acquire) : 0u;
+    const bool has = sdl_has || xi_has || hid_has;
+    const uint32_t mask = sdl_mask | xi_mask | hid_mask;
+    if (has && !g_pad.logged_ready) {
+        g_pad.logged_ready = true;
+        plog(VISE_LOG_INFO, "vi-emotes-pose: pad bridge ready (sdl3=%d xinput=%d hid=%d)",
+             sdl_has ? 1 : 0, xi_has ? 1 : 0, hid_has ? 1 : 0);
+    } else if (!has && !g_pad.logged_ready && g_pad.diag_logs < 3) {
+        g_pad.diag_t += dt;
+        if (g_pad.diag_t >= 5.0) {
+            g_pad.diag_t = 0.0;
+            ++g_pad.diag_logs;
+            plog(VISE_LOG_INFO, "vi-emotes-pose: pad bridge waiting (sdl_mod=%d was_init=0x%X count=%d gp_null=%d owned=%d xi=%d)",
+                 g_pad.sdl_mod ? 1 : 0, g_pad.dbg_was_init, g_pad.dbg_count,
+                 g_pad.dbg_gp_null ? 1 : 0, g_pad.owned_gp ? 1 : 0, xi_has ? 1 : 0);
+        }
+    }
+    if (!g_pad.synced_once || has != g_pad.last_has || mask != g_pad.last_mask) {
+        g_pad.synced_once = true;
+        g_pad.last_has = has;
+        g_pad.last_mask = mask;
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), R"({"cmd":"pad","has":"%d","mask":"%u"})", has ? 1 : 0, mask);
+        status(buf);
+    }
+}
+
+void shutdown_pad_bridge()
+{
+    if (g_pad.owned_gp && g_pad.sdl_close_gp) {
+        g_pad.sdl_close_gp(g_pad.owned_gp);
+        g_pad.owned_gp = nullptr;
+        g_pad.owned_id = 0;
+    }
+}
+
+void ensure_input_gate_hooks_installed()
+{
+    if (!g_gate.logged_once)
+        install_input_gate_hooks();
+}
+
+void poll_input_gate_hooks(double dt)
+{
+    sync_gate_active_byte();
+    static double acc = 0.0;
+    static int tries = 0;
+    acc += dt;
+    // Fast initial warmup (first 10s at 1 Hz) to catch late-loading DLLs (SDL3, Kerosene, Menyoo).
+    // Afterwards, run a lightweight self-healing check every 3.0s so Kerosene updates or Workshop
+    // plugin hot-reloads that reclaim host IAT entries are re-wrapped automatically with <5 us cost.
+    const double interval = (tries < 10) ? 1.0 : 3.0;
+    if (acc < interval)
+        return;
+    acc = 0.0;
+    if (tries < 10) {
+        ++tries;
+        install_input_gate_hooks();
+        return;
+    }
+    bool need_reinstall = false;
+    {
+        std::lock_guard lk(g_gate.mtx);
+        for (const GateIatBypass& b : g_gate.iat_bypasses) {
+            if (b.slot && *b.slot != b.stub) {
+                need_reinstall = true;
+                break;
+            }
+        }
+        if (!need_reinstall && !g_gate.sdl_gp_btn.installed && GetModuleHandleW(L"SDL3.dll"))
+            need_reinstall = true;
+    }
+    if (need_reinstall)
+        install_input_gate_hooks();
+}
+
+void shutdown_input_gate_hooks()
+{
+    std::lock_guard lk(g_gate.mtx);
+    g_gate.active_byte.store(0u, std::memory_order_release);
+    remove_iat_bypasses_locked();
+    remove_near_hook_locked(g_gate.x14_get_state);
+    remove_near_hook_locked(g_gate.x14_get_state_ex);
+    remove_near_hook_locked(g_gate.x14_raw_state);
+    remove_near_hook_locked(g_gate.x14_compat_state);
+    remove_near_hook_locked(g_gate.x910_get_state);
+    remove_near_hook_locked(g_gate.x13_get_state);
+    remove_near_hook_locked(g_gate.x13_get_state_ex);
+    remove_near_hook_locked(g_gate.vh_get_pad);
+    remove_near_hook_locked(g_gate.u32_async_key);
+    remove_near_hook_locked(g_gate.u32_key_state);
+    remove_slot_hook_locked(g_gate.u32_kbd_state);
+    remove_slot_hook_locked(g_gate.u32_raw_input);
+    remove_near_hook_locked(g_gate.u32_raw_buf);
+    remove_near_hook_locked(g_gate.w32u_async_key);
+    remove_near_hook_locked(g_gate.hid_usages);
+    remove_near_hook_locked(g_gate.hid_usage_val);
+    remove_near_hook_locked(g_gate.hidd_get_attrs);
+    remove_near_hook_locked(g_gate.hidd_get_ppd);
+    remove_near_hook_locked(g_gate.hidd_input_rep);
+    remove_near_hook_locked(g_gate.mm_joy_pos);
+    remove_near_hook_locked(g_gate.mm_joy_pos_ex);
+    remove_near_hook_locked(g_gate.kb_read_file);
+    remove_near_hook_locked(g_gate.kb_get_ov);
+    remove_near_hook_locked(g_gate.kb_get_ov_ex);
+    remove_near_hook_locked(g_gate.nt_read_file);
+    remove_slot_hook_locked(g_gate.sdl_gp_btn);
+    remove_slot_hook_locked(g_gate.sdl_gp_axis);
+    remove_slot_hook_locked(g_gate.sdl_joy_btn);
+    remove_slot_hook_locked(g_gate.sdl_joy_axis);
+    remove_slot_hook_locked(g_gate.sdl_joy_hat);
+    remove_slot_hook_locked(g_gate.sdl_kbd_state);
+}
+
+// The emote wheel is a Luau HUD (vise.ui.on_hud) drawn on VISE's in-process DX12 overlay. With
+// vise.ini frame_gen_compat = auto (the default) VISE skips that overlay when a frame generation
+// stack is loaded - on VODKA Streamline always is, even with frame generation off - unless a native
+// plugin registered a HUD callback by the end of plugin startup (frame_gen_overlay_required: a
+// ViceHook .asi, register_hud or register_ui). Luau HUDs are not counted, so without Kerosene the
+// wheel opened but was never drawn. One empty HUD callback, registered in vise_plugin_init, keeps the
+// overlay on for every install with no vise.ini edit (frame_gen_compat = safe still wins).
+vise_handle_t g_overlay_hud{};
+
+void VISE_CALL overlay_keepalive_hud(void*, const vise_draw_api_v1*) {}
+
+bool host_has_hud_api(const vise_host_api_v1* host)
+{
+    return host && host->size >= offsetof(vise_host_api_v1, unregister_hud) + sizeof(void*) &&
+           host->register_hud != nullptr && host->unregister_hud != nullptr;
+}
+
+void keep_overlay_on(const vise_host_api_v1* host)
+{
+    if (!host_has_hud_api(host)) {
+        plog(VISE_LOG_WARN, "vi-emotes-pose: this VISE has no register_hud: the emote wheel may not show");
+        return;
+    }
+    const vise_status_t st = host->register_hud(host->ctx, &overlay_keepalive_hud, nullptr, &g_overlay_hud);
+    if (st == VISE_OK)
+        plog(VISE_LOG_INFO, "vi-emotes-pose: HUD consumer registered (keeps the DX12 overlay on for the emote wheel)");
+    else
+        plog(VISE_LOG_WARN, "vi-emotes-pose: register_hud failed (%d): the emote wheel may not show (vise.ini enable_overlay?)",
+             static_cast<int>(st));
 }
 
 } // namespace
@@ -3248,10 +5832,11 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         return st;
     if (g.host)
         return VISE_ERR_ALREADY_REGISTERED;
-    if (const auto st = vise::fill_info(info, "vi-emotes-pose", "1.0.7", "VI Emotes"); st != VISE_OK)
+    if (const auto st = vise::fill_info(info, "vi-emotes-pose", "1.0.59", "VI Emotes"); st != VISE_OK)
         return st;
     g.host = api;
     g.self_pid = GetCurrentProcessId();
+    keep_overlay_on(host);
     if (!api.has_hooks()) {
         api.log(VISE_LOG_INFO, "vi-emotes-pose: this host has no function hooks; nothing to do");
         return VISE_OK;
@@ -3287,6 +5872,12 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (check_fn(kAudioEngineFn, "audio_engine")) {
         g.audio_pause_ready = true;
     }
+    if (check_fn(kShopEntryFn, "shop_entry") && check_fn(kShopExitFn, "shop_exit")) {
+        g.shop_hash_ready = true;
+    }
+    if (check_fn(kUiStateFn, "ui_state")) {
+        g.ui_state_ready = true;
+    }
 
     // <game>/plugins/vi-emotes-pose.asi -> <game>/scripts/vi_emotes/poses/ (and fortnite/poses/)
     HMODULE self = nullptr;
@@ -3311,6 +5902,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     bool fast_ok = false;
     bool cloth_ok = false;
     bool expr_ok = false;
+    bool shop_ok = false;
+    if (api.register_hook(kShopToggleRva, &on_shop_menu_toggled, &g.shop_toggle_original, &g.shop_toggle_hook, kShopToggleStart) == VISE_OK)
+        shop_ok = true;
     if (check_fn(kEnqueuePose, "enqueue_pose")) {
         const auto fst = api.register_hook(kFastPoseJobRva, &on_fast_pose_job, &g.fast_pose_original, &g.fast_pose_hook, kFastPoseJobStart);
         fast_ok = (fst == VISE_OK);
@@ -3326,17 +5920,22 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
             plog(VISE_LOG_WARN, "vi-emotes-pose: could not hook the expressions pass (status %d)", static_cast<int>(est));
     }
     g.wheel_thread = CreateThread(nullptr, 0, &wheel_thread_proc, nullptr, 0, &g.wheel_tid);
+    g.preload_stop.store(false, std::memory_order_release);
+    g.preload_done_cnt.store(-1, std::memory_order_release);
+    g.preload_thread = CreateThread(nullptr, 0, &clip_preloader_proc, nullptr, 0, nullptr);
+    install_input_gate_hooks();
     if (g.pause_flags_ready || g.audio_pause_ready) {
         g.pause_stop.store(false, std::memory_order_release);
         g.pause_thread = CreateThread(nullptr, 0, &pause_thread_proc, nullptr, 0, nullptr);
     }
     api.register_tick(&on_tick, nullptr, &g.tick);
     api.subscribe_event("vi_emotes:pose", &on_event, nullptr, &g.sub);
-    plog(VISE_LOG_INFO, "vi-emotes-pose: ready (pose pass hooked%s%s%s%s%s%s%s%s)",
+    plog(VISE_LOG_INFO, "vi-emotes-pose: ready (pose pass hooked%s%s%s%s%s%s%s%s%s)",
          fast_ok ? ", fast pose hooked" : "", expr_ok ? ", expr pass hooked" : "",
          cloth_ok ? ", cloth pass hooked" : "", g.ped_grid_ready ? ", ped grid ready" : "",
          g.ped_pool_ready ? ", ped pool ready" : "", g.wheel_thread ? ", mouse wheel ready" : "",
-         audio_ok ? ", xaudio2 music ready" : "", g.pause_thread ? ", pause watcher ready" : "");
+         audio_ok ? ", xaudio2 music ready" : "", g.pause_thread ? ", pause watcher ready" : "",
+         (shop_ok || g.shop_hash_ready) ? ", shop ui watcher ready" : "");
     return VISE_OK;
 }
 
@@ -3344,6 +5943,15 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
 {
     if (g.host.get() != host)
         return;
+    if (vise_handle_valid(g_overlay_hud) && host_has_hud_api(host))
+        host->unregister_hud(host->ctx, g_overlay_hud);
+    g_overlay_hud = vise_handle_t{};
+    g.preload_stop.store(true, std::memory_order_release);
+    if (g.preload_thread) {
+        WaitForSingleObject(g.preload_thread, 1000);
+        CloseHandle(g.preload_thread);
+        g.preload_thread = nullptr;
+    }
     g.pause_stop.store(true, std::memory_order_release);
     if (g.pause_thread) {
         WaitForSingleObject(g.pause_thread, 500);
@@ -3351,6 +5959,10 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         g.pause_thread = nullptr;
     }
     g.wheel_open.store(false, std::memory_order_release);
+    g.wheel_hold.store(false, std::memory_order_release);
+    g.wheel_lock_until_ms.store(0, std::memory_order_release);
+    shutdown_pad_bridge();
+    shutdown_input_gate_hooks();
     if (g.wheel_thread) {
         if (g.wheel_tid)
             PostThreadMessageW(g.wheel_tid, WM_QUIT, 0, 0);
