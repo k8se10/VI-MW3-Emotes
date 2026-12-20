@@ -732,6 +732,10 @@ template <class Pass> inline void DrawCount(IDirect3DDevice9* dev, const MW3NCP_
     }
 }
 
+// Optional: a stencil surface the size of the render target, stencil 1 where the first-person gun and hands are.
+// When set, nothing here draws over them (the host builds it; null = no mask).
+inline IDirect3DSurface9* g_gunStencil = nullptr;
+
 inline void OnScene(void* devicePointer)
 {
     if (!g_any || !Get(BeamEffect)) return;
@@ -772,6 +776,21 @@ inline void OnScene(void* devicePointer)
 
     g_frame.state->Capture();
     fx::Set2DStates(dev, g_frame.width, g_frame.height, true);
+    IDirect3DSurface9* savedDepth = nullptr;
+    if (g_gunStencil) {
+        dev->GetDepthStencilSurface(&savedDepth);
+        dev->SetDepthStencilSurface(g_gunStencil);
+        dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+        dev->SetRenderState(D3DRS_STENCILENABLE, TRUE);
+        dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_NOTEQUAL);
+        dev->SetRenderState(D3DRS_STENCILREF, 1);
+        dev->SetRenderState(D3DRS_STENCILMASK, 0xFF);
+        dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0);
+        dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
+        dev->SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+        dev->SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+        dev->SetRenderState(D3DRS_TWOSIDEDSTENCILMODE, FALSE);
+    }
     for (const auto& s : { std::pair<D3DSAMPLERSTATETYPE, DWORD>{ D3DSAMP_MINFILTER, D3DTEXF_POINT }, { D3DSAMP_MAGFILTER, D3DTEXF_POINT }, { D3DSAMP_MIPFILTER, D3DTEXF_NONE },
                            { D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP }, { D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP }, { D3DSAMP_SRGBTEXTURE, FALSE } })
         dev->SetSamplerState(0, s.first, s.second);
@@ -809,6 +828,7 @@ inline void OnScene(void* devicePointer)
         dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(g_vertices.size() / 3), g_vertices.data(), sizeof(BitVertex));
     }
     dev->SetTexture(0, nullptr);
+    if (g_gunStencil) { dev->SetDepthStencilSurface(savedDepth); if (savedDepth) savedDepth->Release(); }
     g_frame.state->Apply();
     depth->Release();
 }
