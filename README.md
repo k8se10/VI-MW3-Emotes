@@ -32,7 +32,7 @@ dancing. One maintained fork, two games.**
 |---|---|---|
 | **What it is** | A plugin for [NCP](https://github.com/k8se10/MW32011NCP), written for this project | Upstream's VI Emotes v1.2.1 with our changes |
 | **Where it works** | Campaign, Spec Ops and Survival, with co-op | Story mode, build 1.0.2.1 |
-| **Emotes** | 129, plus over 1,100 optional extras | 129 |
+| **Emotes** | 129, plus over 1,100 optional extras | 129, plus over 1,100 optional extras |
 | **Guide** | [`mw3/README.md`](mw3/README.md) | [`GTA-VI.md`](GTA-VI.md) |
 
 <a id="what-this-fork-adds"></a>
@@ -68,8 +68,8 @@ MW3 has no emotes, no third-person player and no way to play custom animations. 
 | NPCs put their weapons out of sight while they dance | ✅ |
 | The wheel keeps its buttons to itself: no walking, crouching or firing by accident as you choose or close it | ✅ |
 | Imported emotes loop where the dance really loops, instead of snapping back to the start | ✅ |
-| The pose plugin with the extra emotes' props, plus all of the above ([`poseplug-extras/`](poseplug-extras)) | ✅ |
-| Miku Miku Beam with damage, knockback and the full stage show | 🚧 Being tested; only the [drawing plugin](mikufx/README.md), which puts it into the game's own picture, is here so far |
+| All of it together with the 1,100 extra emotes and their props ([`gta-extras/`](gta-extras/README.md)) | ✅ |
+| Miku Miku Beam with damage, knockback and the full stage show | ✅ [With the extra emotes](gta-extras/README.md), drawn [into the game itself](mikufx/README.md), behind people and walls |
 
 The first five are also offered to upstream in
 [pull request #17](https://github.com/skicarver522/VI-Emotes/pull/17).
@@ -90,7 +90,9 @@ Controls, settings and the extra emotes are in the [MW3 guide](mw3/README.md).
 
 **GTA VI**
 
-Follow the [GTA VI guide](GTA-VI.md) for VISE and the emotes, then put this repository's `scripts` folder over it and build
+With the extra emotes and the Miku Miku Beam: follow [`gta-extras/`](gta-extras/README.md).
+
+Without them: follow the [GTA VI guide](GTA-VI.md) for VISE and the emotes, then put this repository's `scripts` folder over it and build
 the pose plugin with `poseplug\build\p.cmd`.
 
 <a id="known-gaps"></a>
@@ -102,6 +104,7 @@ the pose plugin with `poseplug\build\p.cmd`.
 | Some extra emotes' songs were cut short by their converter, so they jump back on the beat instead of playing on | Both |
 | About 2% of the extra emotes have twisted arms in their source clips | Both |
 | Glows and particles from Fortnite are missing from nearly every emote; they were never in the packs | Both |
+| People hit by the Miku Miku Beam are pushed but do not go limp | GTA VI |
 | Props show on your own character only | MW3 |
 | No emotes in Multiplayer, on purpose | MW3 |
 

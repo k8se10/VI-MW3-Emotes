@@ -3,8 +3,8 @@
 Draws the Miku Miku Beam in GTA VI with real light and at the screen's own resolution, using the same shader maths as the
 [MW3 version](../mw3/README.md#miku-miku-beam).
 
-**Status:** works in offline tests; drawing into the game's own picture is not yet confirmed in game. The script that drives
-it is not in this repository yet, so the plugin does nothing useful on its own.
+**Status:** works in game. The script that drives it is [`vi_emotes_miku.luau`](../gta-extras/scripts/vi_emotes_miku.luau), see
+[`gta-extras/`](../gta-extras/README.md); the plugin does nothing on its own.
 
 ## How it draws
 
