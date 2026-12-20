@@ -63,6 +63,8 @@ local DEFAULTS = {
     lock_rotation = true,    -- the character keeps facing where the emote started when you turn the camera
     music = true,            -- play the emote's music
     music_volume = 1.0,      -- 0.25 .. 2
+    music_walls = false,     -- walls between you and the dancers muffle the party music
+    hide_guest_weapons = true, -- people dancing with you put their weapon out of sight
     ui_sounds = true,        -- wheel tick / open / play sounds
     slow_wheel = false,      -- slow motion while the wheel is open (off by default)
     show_hud = false,        -- bottom status banner showing active emote and dancing NPC count
@@ -303,6 +305,7 @@ type GuestState = {
     freeze_at: number?,
     hp: number?,
     d2: number?,
+    at: { number }?,        -- where they dance (the party music comes from there)
 }
 local guests: { [string]: GuestState } = {}
 local guest_list = {}       -- same handles, in order
@@ -703,7 +706,6 @@ local music = {
     path = nil :: string?,  -- playing now
     next = nil :: string?,  -- after it ends (the loop)
     emote = nil,
-    anchor = nil :: { number }?, -- a fixed place (NPC sync after you left) instead of the player
 }
 local missing_music = {}    -- [path] = true when play_at refused the file
 
@@ -742,7 +744,9 @@ local function music_stop()
     music.path = nil
     music.next = nil
     music.emote = nil
-    music.anchor = nil
+    vx.mix.sources = {}
+    vx.mix.fresh = true
+    vx.mix.sent = nil
     ui.music_on = false
 end
 
@@ -808,7 +812,153 @@ local function music_start(emote, x: number, y: number, z: number)
     end
 end
 
-local function music_tick(ped: string?)
+-- The party mix: the music comes from everyone who is dancing, not from the spot where the emote
+-- started. Each source (you, and the MIX_NEAREST guests closest to the camera) fades in and out over
+-- half a second; the loudest one sets the volume and all of them together set the direction.
+-- A guest who is hurt, dead or gone is no longer in `guests` and fades out. With nobody left in
+-- range the music goes on silently, in time, until someone dances near you again.
+vx.MIX_NEAREST = 16
+vx.MIX_NEAR = 4.0       -- metres: full volume up to here ...
+vx.MIX_FAR = 45.0       -- ... and silent from here
+vx.mix = {
+    sources = {},       -- [handle, or "player"] = { x, y, z, w = fade 0..1, clear = 0..1 }
+    fresh = true,       -- the music just started: no fade-in
+    pick_t = 0.0,
+    wall_at = 0,
+    wall_works = false, -- the line of sight test has said "clear" at least once
+}
+
+-- the guests nearest to the camera, every quarter of a second
+function vx.mix_pick(cx: number, cy: number, cz: number)
+    local near = {}
+    for h, g in pairs(guests) do
+        local at = g.at
+        if at then
+            local dx, dy, dz = at[1] - cx, at[2] - cy, at[3] - cz
+            local d2 = dx * dx + dy * dy + dz * dz
+            if d2 < vx.MIX_FAR * vx.MIX_FAR then
+                table.insert(near, { h = h, d2 = d2 })
+            end
+        end
+    end
+    table.sort(near, function(a, b)
+        return a.d2 < b.d2
+    end)
+    local picked = {}
+    for i = 1, math.min(#near, vx.MIX_NEAREST) do
+        picked[near[i].h] = true
+    end
+    vx.mix.picked = picked
+end
+
+-- one line of sight test per tick, taking turns
+function vx.mix_walls(ped: string?)
+    local mix = vx.mix
+    if not settings.music_walls or not ped then
+        for _, src in pairs(mix.sources) do
+            src.clear = 1.0
+        end
+        return
+    end
+    local turn = {}
+    for h in pairs(mix.sources) do
+        if h ~= "player" then
+            table.insert(turn, h)
+        end
+    end
+    if #turn == 0 then
+        return
+    end
+    table.sort(turn)
+    mix.wall_at = mix.wall_at % #turn + 1
+    local h = turn[mix.wall_at]
+    local ok, clear = call("ENTITY::HAS_ENTITY_CLEAR_LOS_TO_ENTITY", "h,h,b,b->b", ped, h, false, false)
+    if ok and clear == true then
+        mix.wall_works = true
+    end
+    -- until it has answered "clear" once, a "blocked" may only mean the test does not work here
+    if ok and mix.wall_works then
+        local src = mix.sources[h]
+        src.clear += ((if clear == true then 1.0 else 0.0) - src.clear) * 0.3
+    end
+end
+
+-- volume (0..1), left and right balance, stereo spread (1 = the file's own stereo, 0 = mono),
+-- low-pass cutoff in Hz
+function vx.mix_tick(dt: number, ped: string?, px: number?, py: number?, pz: number?, cx: number, cy: number, cz: number, ch: number): (number, number, number, number, number)
+    local mix = vx.mix
+    mix.pick_t -= dt
+    if mix.pick_t <= 0 or mix.fresh or not mix.picked then
+        mix.pick_t = 0.25
+        vx.mix_pick(cx, cy, cz)
+    end
+    for h in pairs(mix.picked) do
+        local g = guests[h]
+        if g and g.at then
+            local src = mix.sources[h] or { w = 0.0, clear = 1.0 }
+            src[1], src[2], src[3] = g.at[1], g.at[2], g.at[3] + 0.8
+            mix.sources[h] = src
+        end
+    end
+    if current and px then
+        local src = mix.sources.player or { w = 0.0, clear = 1.0 }
+        src[1], src[2], src[3] = px, py, (pz :: number) + 0.8
+        mix.sources.player = src
+    end
+    vx.mix_walls(ped)
+
+    local step = dt * 2 -- half a second from silent to full
+    local loud, total, left2, right2, spread, cut = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+    for h, src in pairs(mix.sources) do
+        local alive = if h == "player" then current ~= nil else (guests[h] ~= nil and mix.picked[h] == true)
+        if mix.fresh and alive then
+            src.w = 1.0
+        else
+            src.w = math.clamp(src.w + (if alive then step else -step), 0.0, 1.0)
+        end
+        if src.w <= 0 and not alive then
+            mix.sources[h] = nil
+        else
+            local dx, dy, dz = src[1] - cx, src[2] - cy, src[3] - cz
+            local flat = math.sqrt(dx * dx + dy * dy)
+            local dist = math.sqrt(flat * flat + dz * dz)
+            local far = math.clamp((dist - vx.MIX_NEAR) / (vx.MIX_FAR - vx.MIX_NEAR), 0.0, 1.0)
+            local gain = (1.0 - far) * (1.0 - far) * src.w * (0.35 + 0.65 * src.clear)
+            loud = math.max(loud, gain)
+            local p = gain * gain
+            if p > 0 then
+                -- heading in radians: 0 looks along +Y, right is (cos, sin)
+                local side, ahead = 0.0, 1.0
+                if flat > 0.1 then
+                    side = (dx * math.cos(ch) + dy * math.sin(ch)) / flat
+                    ahead = (dy * math.cos(ch) - dx * math.sin(ch)) / flat
+                end
+                -- your own emote keeps the file's full stereo, as without a party; a guest is all
+                -- around you within a metre and narrows with distance, never to one ear only
+                local wide = if h == "player" then 1.0 else math.clamp(1.0 - (dist - 1.0) / 3.0, 0.25, 1.0)
+                local angle = (side * (1.0 - wide) + 1.0) * math.pi / 4
+                total += p
+                left2 += p * math.cos(angle) ^ 2
+                right2 += p * math.sin(angle) ^ 2
+                spread += p * wide
+                local open = if h == "player"
+                    then 1.0
+                    else (1.0 - 0.5 * far) * (0.1 + 0.9 * src.clear) * (if ahead < 0 then 1.0 + 0.4 * ahead else 1.0)
+                cut += p * open
+            end
+        end
+    end
+    mix.fresh = false
+    if total <= 0 then
+        return 0.0, 1.0, 1.0, 1.0, 20000
+    end
+    -- 1 and 1 straight ahead; to one side that side stays at 1 and the other goes down
+    local l, r = math.sqrt(left2 / total), math.sqrt(right2 / total)
+    local top = math.max(l, r)
+    return loud, l / top, r / top, spread / total, 20000 * cut / total
+end
+
+local function music_tick(ped: string?, dt: number)
     local okc, cx, cy, cz = call("CAMERA::GET_FINAL_RENDERED_CAM_COORD", "->v3")
     local okr, _, _, ch = call("CAMERA::GET_FINAL_RENDERED_CAM_ROT", "i32->v3", 2)
     if okc and okr then
@@ -818,29 +968,56 @@ local function music_tick(ped: string?)
         return
     end
     local x, y, z
-    if music.anchor then
-        x, y, z = music.anchor[1], music.anchor[2], music.anchor[3]
-    elseif ped then
+    if ped then
         x, y, z = coords(ped)
     end
-    if not x then
+    if music.plugin then
+        local loud, l, r, spread, cut = 1.0, 1.0, 1.0, 1.0, 20000
+        if okc and okr and cx then
+            loud, l, r, spread, cut = vx.mix_tick(dt, ped, x, y, z, cx, cy :: number, cz :: number, ch :: number)
+        end
+        local vol = settings.music_volume * MUSIC_GAIN * loud
+        local sent = vx.mix.sent or { 1, 1, 1, 20000 }
+        if
+            math.abs(vol - music.last_vol) > 0.01
+            or (vol == 0 and music.last_vol ~= 0)
+            or math.abs(l - sent[1]) > 0.01
+            or math.abs(r - sent[2]) > 0.01
+            or math.abs(spread - sent[3]) > 0.02
+            or math.abs(cut - sent[4]) > 400
+        then
+            music.last_vol = vol
+            vx.mix.sent = { l, r, spread, cut }
+            -- an older vi-emotes-pose.asi only reads `vol`
+            pcall(vise.events.emit, "vi_emotes:pose", {
+                cmd = "music_vol",
+                vol = string.format("%.3f", vol),
+                left = string.format("%.3f", l),
+                right = string.format("%.3f", r),
+                spread = string.format("%.3f", spread),
+                cut = string.format("%.0f", cut),
+            })
+        end
         return
     end
-    if music.plugin then
-        local atten = 1.0
-        if okc and cx then
-            local dx, dy, dz = (x :: number) - (cx :: number), (y :: number) - (cy :: number), ((z :: number) + 0.8) - (cz :: number)
-            local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-            if dist > 4.0 then
-                atten = math.clamp(1.0 - (dist - 4.0) / 41.0, 0.0, 1.0)
-                atten = atten * atten
+    -- VISE's own player has one place per sound: the dancer nearest to the camera
+    if okc and cx then
+        local best = math.huge
+        if current and x then
+            best = (x - cx) ^ 2 + ((y :: number) - (cy :: number)) ^ 2 + ((z :: number) - (cz :: number)) ^ 2
+        end
+        for _, g in pairs(guests) do
+            local at = g.at
+            if at then
+                local d2 = (at[1] - cx) ^ 2 + (at[2] - (cy :: number)) ^ 2 + (at[3] - (cz :: number)) ^ 2
+                if d2 < best then
+                    best = d2
+                    x, y, z = at[1], at[2], at[3]
+                end
             end
         end
-        local vol = settings.music_volume * MUSIC_GAIN * atten
-        if math.abs(vol - music.last_vol) > 0.01 then
-            music.last_vol = vol
-            pcall(vise.events.emit, "vi_emotes:pose", { cmd = "music_vol", vol = string.format("%.3f", vol) })
-        end
+    end
+    if not x then
         return
     end
     local ok, still = false, false
@@ -1322,10 +1499,20 @@ local function lock_guest_state(h: string, on: boolean, posed: boolean?)
     else
         call("PED::SET_PED_CAN_PLAY_AMBIENT_ANIMS", "h,b->", h, true)
         call("PED::SET_PED_CAN_PLAY_AMBIENT_BASE_ANIMS", "h,b->", h, true)
+        vx.show_weapon(h, true)
+    end
+end
+
+vx.unarmed = {} -- guests whose weapon we put out of sight
+function vx.show_weapon(h: string, on: boolean)
+    if (on and vx.unarmed[h]) or (not on and settings.hide_guest_weapons) then
+        vx.unarmed[h] = if on then nil else true
+        call("WEAPON::SET_PED_CURRENT_WEAPON_VISIBLE", "h,b,b,b->", h, on, false, false)
     end
 end
 
 local function start_on_guest(h: string, emote): (boolean, boolean)
+    vx.show_weapon(h, false)
     if pose_usable(emote) then
         call("TASK::TASK_STAND_STILL", "h,i32->", h, -1)
         set_ik_enabled(h, false)
@@ -1539,6 +1726,7 @@ local function maintain_one_guest(h: string, g: GuestState, px: number?, py: num
             local dx, dy, dz = gx - px, (gy :: number) - (py :: number), (gz :: number) - (pz :: number)
             d2 = dx * dx + dy * dy + dz * dz
             g.d2 = d2
+            g.at = { gx, gy :: number, gz :: number }
             if current ~= nil and d2 > drop_r2 then
                 keep = false
             end
@@ -1697,7 +1885,7 @@ local function recruit(ped: string)
     -- left frozen half-recruited, upkeep gone, and Y / wheel jobs never processed again).
     local emote = sync_emote
     local scanned = all_world_peds(ped, px, py :: number, pz :: number)
-    local candidates: { { h: string, d2: number } } = {}
+    local candidates: { { h: string, d2: number, at: { number } } } = {}
     for i, h in ipairs(scanned) do
         if h ~= ped
             and not guests[h]
@@ -1708,7 +1896,7 @@ local function recruit(ped: string)
                 local dx, dy, dz = x - px, (y :: number) - py, (z :: number) - (pz :: number)
                 local d2 = dx * dx + dy * dy + dz * dz
                 if d2 <= r2 then
-                    table.insert(candidates, { h = h, d2 = d2 })
+                    table.insert(candidates, { h = h, d2 = d2, at = { x, y :: number, z :: number } })
                 end
             end
         end
@@ -1797,6 +1985,7 @@ local function recruit(ped: string)
                 freeze_at = if freeze_now then 0 else sync_clock + 0.45,
                 hp = health(h),
                 d2 = cand.d2,
+                at = cand.at,
             }
             table.insert(guest_list, h)
             recruited_now += 1
@@ -1832,6 +2021,7 @@ local function switch_guests(emote)
             local freeze_at = if g then (g.freeze_at or 0) else 0
             local hp = if g then g.hp else health(h)
             local d2 = if g then g.d2 else 0
+            local at = if g then g.at else nil
             if g and g.posed and not pose_usable(emote) then
                 pose_stop(h)
             end
@@ -1846,6 +2036,7 @@ local function switch_guests(emote)
                 freeze_at = freeze_at,
                 hp = hp,
                 d2 = d2,
+                at = at,
             }
         end
         if idx % 60 == 0 then
@@ -2008,13 +2199,8 @@ local function do_stop(everyone: boolean)
     if everyone or (not sync_on and #guest_list == 0) then
         music_stop()
         end_sync(true)
-    elseif music.emote and ped then
-        -- Synced NPCs keep dancing until manually unlocked (Y or Reset): music stays with them
-        local x, y, z = coords(ped)
-        if x then
-            music.anchor = { x, y :: number, z :: number }
-        end
     end
+    -- otherwise synced NPCs keep dancing until manually unlocked (Y or Reset), and the music with them
 end
 
 local function do_reset()
@@ -2326,6 +2512,14 @@ if MenuBridge then
             settings.music_volume = if settings.music_volume >= 2.0 then 0.25 else settings.music_volume + 0.25
             save_settings()
             main_page:set_label("volume", volume_label())
+        end)
+        main_page:add_toggle("music_walls", "Walls muffle party music", "Party music is quieter and duller when a wall is between you and the dancers (off by default).", settings.music_walls, function(on)
+            settings.music_walls = on
+            save_settings()
+        end)
+        main_page:add_toggle("hide_guest_weapons", "Hide NPC weapons", "People dancing with you put their weapon out of sight until they stop.", settings.hide_guest_weapons, function(on)
+            settings.hide_guest_weapons = on
+            save_settings()
         end)
         main_page:add_toggle("ui_sounds", "Wheel UI sounds", "Navigation ticks and activation sound.", settings.ui_sounds, function(on)
             settings.ui_sounds = on
@@ -2898,7 +3092,7 @@ end)
 -- When vi-emotes-pose.asi v1.0.4+ is loaded, its OS-level pause watcher reads GTA VI's live
 -- engine & audio pause flags directly so BOTH XAudio2 music and animations freeze instantly even
 -- while the game's script VM is suspended during the Pause Menu.
-vise.on_tick(function()
+vise.on_tick(function(dt: number)
     if not vise.native.available() then
         return
     end
@@ -2914,7 +3108,7 @@ vise.on_tick(function()
         set_pause_state(false)
     end
     if not is_game_paused() then
-        music_tick(player_ped())
+        music_tick(player_ped(), if dt > 0 and dt < 0.5 then dt else 1 / 60)
     end
 end)
 

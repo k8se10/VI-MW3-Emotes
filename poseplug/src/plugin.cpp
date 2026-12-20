@@ -336,6 +336,14 @@ bool load_wav_file(const std::wstring& path, WavData& out)
     return ok && have_fmt && have_data;
 }
 
+// Where the music is heard from. The default is the file's own stereo, wide open.
+struct MusicPlace {
+    float left = 1.0f;       // 0..1 per ear
+    float right = 1.0f;
+    float spread = 1.0f;     // 1 = the file's own stereo, 0 = mono
+    float cutoff = 20000.0f; // low-pass, Hz
+};
+
 class MusicPlayer {
     using XAudio2CreateFn = HRESULT(WINAPI*)(IXAudio2**, UINT32, XAUDIO2_PROCESSOR);
 
@@ -367,6 +375,7 @@ class MusicPlayer {
     bool should_loop_ = true;
     bool paused_ = false;
     float vol_ = 0.55f;
+    MusicPlace place_{};
 
     static DWORD WINAPI loader_proc(LPVOID param)
     {
@@ -415,11 +424,12 @@ class MusicPlayer {
                 should_loop_ = req.should_loop;
                 // Respect any set_paused() / set_volume() calls that arrived while loading
                 const WAVEFORMATEX& first_fmt = hi ? intro_.fmt : loop_.fmt;
-                if (FAILED(xa_->CreateSourceVoice(&voice_, &first_fmt)) || !voice_) {
+                if (FAILED(xa_->CreateSourceVoice(&voice_, &first_fmt, XAUDIO2_VOICE_USEFILTER)) || !voice_) {
                     stop_voice_locked();
                     continue;
                 }
                 voice_->SetVolume(vol_);
+                apply_place_locked();
                 if (hi) {
                     XAUDIO2_BUFFER b{};
                     b.AudioBytes = static_cast<UINT32>(intro_.pcm.size());
@@ -489,6 +499,36 @@ class MusicPlayer {
         return true;
     }
 
+    void apply_place_locked()
+    {
+        if (!voice_ || !master_)
+            return;
+        XAUDIO2_VOICE_DETAILS in{}, out{};
+        voice_->GetVoiceDetails(&in);
+        master_->GetVoiceDetails(&out);
+        // Mono and stereo music on anything with a front left and right; the rest keeps XAudio2's own mix
+        if (in.InputChannels <= 2 && out.InputChannels >= 2 && out.InputChannels <= XAUDIO2_MAX_AUDIO_CHANNELS) {
+            float m[2 * XAUDIO2_MAX_AUDIO_CHANNELS]{}; // [in + channels_in * out]; out 0 and 1 = front left, right
+            if (in.InputChannels == 1) {
+                m[0] = place_.left;
+                m[1] = place_.right;
+            } else {
+                const float own = 0.5f + 0.5f * place_.spread;
+                const float other = 0.5f - 0.5f * place_.spread;
+                m[0] = place_.left * own;
+                m[1] = place_.left * other;
+                m[2] = place_.right * other;
+                m[3] = place_.right * own;
+            }
+            voice_->SetOutputMatrix(master_, in.InputChannels, out.InputChannels, m);
+        }
+        XAUDIO2_FILTER_PARAMETERS f{LowPassFilter, 1.0f, 1.0f}; // 1, 1 = no filtering
+        const float rate = static_cast<float>(in.InputSampleRate);
+        if (rate > 0.0f && place_.cutoff * 6.0f < rate)
+            f.Frequency = 2.0f * std::sin(3.14159265f * place_.cutoff / rate);
+        voice_->SetFilterParameters(&f);
+    }
+
     void stop_voice_locked()
     {
         if (voice_) {
@@ -535,6 +575,7 @@ public:
                 voice_->Stop(0);
             paused_ = start_paused;
             vol_ = std::fmax(0.0f, std::fmin(2.5f, vol));
+            place_ = {};
         }
         {
             std::unique_lock lk(req_mtx_);
@@ -560,6 +601,16 @@ public:
         vol_ = std::fmax(0.0f, std::fmin(2.5f, vol));
         if (voice_)
             voice_->SetVolume(vol_);
+    }
+
+    void set_place(const MusicPlace& p)
+    {
+        std::unique_lock lock(mtx_);
+        place_.left = std::fmax(0.0f, std::fmin(1.0f, p.left));
+        place_.right = std::fmax(0.0f, std::fmin(1.0f, p.right));
+        place_.spread = std::fmax(0.0f, std::fmin(1.0f, p.spread));
+        place_.cutoff = std::fmax(200.0f, std::fmin(20000.0f, p.cutoff));
+        apply_place_locked();
     }
 
     void set_paused(bool p)
@@ -588,8 +639,9 @@ public:
             voice_->Stop(0);
             voice_->DestroyVoice();
             voice_ = nullptr;
-            if (has_loop_ && SUCCEEDED(xa_->CreateSourceVoice(&voice_, &loop_.fmt)) && voice_) {
+            if (has_loop_ && SUCCEEDED(xa_->CreateSourceVoice(&voice_, &loop_.fmt, XAUDIO2_VOICE_USEFILTER)) && voice_) {
                 voice_->SetVolume(vol_);
+                apply_place_locked();
                 XAUDIO2_BUFFER lb{};
                 lb.AudioBytes = static_cast<UINT32>(loop_.pcm.size());
                 lb.pAudioData = loop_.pcm.data();
@@ -2630,6 +2682,17 @@ void VISE_CALL on_event(void*, vise_str_view_t, vise_str_view_t payload)
         const std::string vs = json_str(json, "vol");
         if (!vs.empty())
             g_music.set_volume(std::strtof(vs.c_str(), nullptr));
+        // An older vi_emotes.luau sends only `vol`
+        MusicPlace place{};
+        const std::string ls = json_str(json, "left"), rs = json_str(json, "right");
+        const std::string ss = json_str(json, "spread"), cs = json_str(json, "cut");
+        if (!ls.empty() && !rs.empty() && !ss.empty() && !cs.empty()) {
+            place.left = std::strtof(ls.c_str(), nullptr);
+            place.right = std::strtof(rs.c_str(), nullptr);
+            place.spread = std::strtof(ss.c_str(), nullptr);
+            place.cutoff = std::strtof(cs.c_str(), nullptr);
+            g_music.set_place(place);
+        }
         return;
     }
     if (cmd == "music_stop") {
