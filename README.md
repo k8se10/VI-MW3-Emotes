@@ -68,7 +68,7 @@ MW3 has no emotes, no third-person player and no way to play custom animations. 
 | NPCs put their weapons out of sight while they dance | ✅ |
 | The wheel keeps its buttons to itself: no walking, crouching or firing by accident as you choose or close it | ✅ |
 | Imported emotes loop where the dance really loops, instead of snapping back to the start | ✅ |
-| Miku Miku Beam with damage, knockback and the full stage show | 🚧 Being tested, not in the repository yet |
+| Miku Miku Beam with damage, knockback and the full stage show | 🚧 Being tested; only the [drawing plugin](mikufx/README.md) is here so far |
 
 The first five are also offered to upstream in
 [pull request #17](https://github.com/skicarver522/VI-Emotes/pull/17).
