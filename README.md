@@ -1,4 +1,32 @@
-# VI Emotes
+# VI-MW3-Emotes
+
+Fortnite-style emotes for two games, kept in one place:
+
+| Game | Where | State |
+|---|---|---|
+| **Grand Theft Auto VI** | the rest of this page | [VI Emotes](https://github.com/skicarver522/VI-Emotes) v1.2.1 plus the changes below |
+| **Call of Duty: Modern Warfare 3 (2011)** | [`mw3/`](mw3/README.md) | a plugin for [NCP](https://github.com/k8se10/MW32011NCP), Campaign, Spec Ops and Survival only |
+
+This is a maintained fork of [skicarver522/VI-Emotes](https://github.com/skicarver522/VI-Emotes), who made the GTA VI
+version. The optional extra emotes come from [CheesyPoofs346/VI-Emotes](https://github.com/CheesyPoofs346/VI-Emotes).
+
+**Changed from upstream, in the GTA VI version:**
+
+- Party music comes from the dancers, with direction, and NPCs can put their weapons away while they dance.
+- The emote wheel no longer lets its buttons through to the game.
+- Imported emotes loop at their true point, dance and song.
+
+**No emotes are in this repository.** Clips, music, icons and props are downloaded from their authors' own releases.
+
+**Licences:** MIT ([`LICENSE`](LICENSE)), except the MW3 plugin's own code in `mw3/`, which keeps NCP's licence
+([`mw3/ncp/LICENSE`](mw3/ncp/LICENSE)): free to use, change and share with credit, never to be sold. The parts of it that
+come from VI Emotes stay MIT ([`mw3/LICENSE-VI-Emotes.txt`](mw3/LICENSE-VI-Emotes.txt)).
+
+There is no release here yet. The GTA VI install steps below still use upstream's downloads, without the changes above.
+
+---
+
+# VI Emotes (GTA VI)
 
 Fortnite-style emote wheel and custom skeletal pose engine for **GTA VI (build 1.0.2.1)** running on **VODKA 0.7.6+** or **larp-more-better 0.6.1+** with **[VISE 0.6.2+](https://github.com/letilav0/VISE)**.
 

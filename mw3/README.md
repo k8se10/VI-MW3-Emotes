@@ -1,6 +1,7 @@
 # vi_emotes
 
-The emote wheel of [VI Emotes](https://github.com/skicarver522/VI-Emotes), ported to Modern Warfare 3 as an NCP plugin:
+The emote wheel of [VI Emotes](https://github.com/skicarver522/VI-Emotes), ported to Modern Warfare 3 as a plugin for
+[NCP](https://github.com/k8se10/MW32011NCP), which it needs:
 129 emotes with music, walking emotes, and a party mode that makes everyone nearby dance along. Over 1,100 more are an optional extra
 download.
 
@@ -130,8 +131,8 @@ same emote files: one you do not have is not shown. `Share=0` turns all of it of
 | `audio.hpp`, `wheel_draw.hpp`, `settings.hpp` | Music, drawing, `vi_emotes.ini` |
 | `tests/test_rig.cpp` | Checks the fit of every clip without the game |
 
-Reverse-engineering notes: [`player_body_and_pose_x64.md`](../../../re_notes/x64_migration/player_body_and_pose_x64.md) and
-[`vi_emotes_props_format.md`](../../../re_notes/vi_emotes_props_format.md).
+Reverse-engineering notes: [`player_body_and_pose_x64.md`](https://github.com/k8se10/MW32011NCP/blob/main/re_notes/x64_migration/player_body_and_pose_x64.md) and
+[`vi_emotes_props_format.md`](https://github.com/k8se10/MW32011NCP/blob/main/re_notes/vi_emotes_props_format.md).
 
 ## Credit
 
