@@ -251,6 +251,9 @@ float3 Ray(float2 uv) { return Ahead.xyz + Right.xyz * (uv.x * 2.0 - 1.0) + Up.x
 float Depth(float2 uv) { float d = tex2D(DepthMap, uv).r; return (d <= 0.0 || d > 60000.0) ? 60000.0 : d; }
 
 // The beam's light on what is around it: added in proportion to the colour already there.
+// NCP's gun mask (bound in DepthMap's place) to stencil 1 where the gun and hands are.
+float4 GunStencil(float2 uv : TEXCOORD0) : COLOR { clip(tex2D(DepthMap, uv).r - 0.5); return 0.0; }
+
 float4 Light(float2 uv : TEXCOORD0) : COLOR
 {
     float d = Depth(uv);
@@ -470,6 +473,8 @@ inline fx::Frame g_frame;
 inline IDirect3DDevice9* g_device;
 inline IDirect3DPixelShader9 *g_light, *g_beam, *g_bit, *g_count, *g_pillar, *g_floor, *g_star, *g_bars, *g_spot, *g_burst;
 inline bool g_tried = false;
+inline IDirect3DPixelShader9* g_gunPs;      // GunStencil
+inline IDirect3DSurface9* g_ownStencil;     // built from NCP's gun mask when the host gives none
 inline std::vector<Bit> g_bits;
 inline std::vector<BitVertex> g_vertices;
 
@@ -481,6 +486,8 @@ inline void Release()
     fx::SafeRelease(g_count);
     fx::SafeRelease(g_pillar);
     for (auto* p : { &g_floor, &g_star, &g_bars, &g_spot, &g_burst }) fx::SafeRelease(*p);
+    fx::SafeRelease(g_gunPs);
+    fx::SafeRelease(g_ownStencil);
     g_frame.Release();
     g_device = nullptr;
     g_tried = false;
@@ -767,6 +774,7 @@ inline void OnScene(void* devicePointer)
         g_bars = fx::CompilePs(g_api, dev, kShaders, "Bars");
         g_spot = fx::CompilePs(g_api, dev, kShaders, "Spot");
         g_burst = fx::CompilePs(g_api, dev, kShaders, "Burst");
+        g_gunPs = fx::CompilePs(g_api, dev, kShaders, "GunStencil");
     }
     if (!g_light || !g_beam || !g_bit || !g_count || !g_pillar || !g_floor || !g_star || !g_bars || !g_spot || !g_burst) return;
     for (int i = 0; i < 2; ++i) if (on(shots[i])) Emit(shots[i], i, dt);
@@ -775,11 +783,60 @@ inline void OnScene(void* devicePointer)
     if (!depth) return;
 
     g_frame.state->Capture();
+    // NCP 7 and later: the gun's shape, made into stencil here unless the host already gave one.
+    IDirect3DSurface9* gunStencil = g_gunStencil;
+    if (!gunStencil && g_gunPs && g_core->coreApiVersion >= 7) {
+        if (auto* mask = static_cast<IDirect3DTexture9*>(g_core->AcquireViewmodelMask())) {
+            IDirect3DSurface9* rt = nullptr;
+            D3DSURFACE_DESC t = {};
+            if (SUCCEEDED(dev->GetRenderTarget(0, &rt)) && rt) { rt->GetDesc(&t); rt->Release(); }
+            if (g_ownStencil) {
+                D3DSURFACE_DESC o;
+                g_ownStencil->GetDesc(&o);
+                if (o.Width != t.Width || o.Height != t.Height || o.MultiSampleType != t.MultiSampleType) fx::SafeRelease(g_ownStencil);
+            }
+            if (!g_ownStencil && t.Width)
+                dev->CreateDepthStencilSurface(t.Width, t.Height, D3DFMT_D24S8, t.MultiSampleType, t.MultiSampleQuality, FALSE, &g_ownStencil, nullptr);
+            if (g_ownStencil) {
+                IDirect3DSurface9* old = nullptr;
+                dev->GetDepthStencilSurface(&old);
+                dev->SetDepthStencilSurface(g_ownStencil);
+                fx::Set2DStates(dev, g_frame.width, g_frame.height, true);
+                dev->Clear(0, nullptr, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 1.0f, 0);
+                dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+                dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+                dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+                dev->SetRenderState(D3DRS_STENCILENABLE, TRUE);
+                dev->SetRenderState(D3DRS_TWOSIDEDSTENCILMODE, FALSE);
+                dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
+                dev->SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_REPLACE);
+                dev->SetRenderState(D3DRS_STENCILREF, 1);
+                dev->SetRenderState(D3DRS_STENCILWRITEMASK, 0xFF);
+                dev->SetTexture(0, mask);
+                dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+                dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+                dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
+                dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+                dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+                dev->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
+                dev->SetPixelShader(g_gunPs);
+                const float w = static_cast<float>(t.Width) - 0.5f, h = static_cast<float>(t.Height) - 0.5f;
+                const float q[4][6] = { { -0.5f, -0.5f, 0, 1, 0, 0 }, { w, -0.5f, 0, 1, 1, 0 }, { -0.5f, h, 0, 1, 0, 1 }, { w, h, 0, 1, 1, 1 } };
+                dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
+                dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(q[0]));
+                dev->SetTexture(0, nullptr);
+                dev->SetDepthStencilSurface(old);
+                if (old) old->Release();
+                gunStencil = g_ownStencil;
+            }
+            mask->Release();
+        }
+    }
     fx::Set2DStates(dev, g_frame.width, g_frame.height, true);
     IDirect3DSurface9* savedDepth = nullptr;
-    if (g_gunStencil) {
+    if (gunStencil) {
         dev->GetDepthStencilSurface(&savedDepth);
-        dev->SetDepthStencilSurface(g_gunStencil);
+        dev->SetDepthStencilSurface(gunStencil);
         dev->SetRenderState(D3DRS_ZENABLE, FALSE);
         dev->SetRenderState(D3DRS_STENCILENABLE, TRUE);
         dev->SetRenderState(D3DRS_STENCILFUNC, D3DCMP_NOTEQUAL);
@@ -828,7 +885,7 @@ inline void OnScene(void* devicePointer)
         dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, static_cast<UINT>(g_vertices.size() / 3), g_vertices.data(), sizeof(BitVertex));
     }
     dev->SetTexture(0, nullptr);
-    if (g_gunStencil) { dev->SetDepthStencilSurface(savedDepth); if (savedDepth) savedDepth->Release(); }
+    if (gunStencil) { dev->SetDepthStencilSurface(savedDepth); if (savedDepth) savedDepth->Release(); }
     g_frame.state->Apply();
     depth->Release();
 }
