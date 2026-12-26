@@ -958,7 +958,15 @@ inline void PlaceMusic(float dt)
 
 inline void SlowMotion(bool on)
 {
-    if ((At<game::u8>(game::Cent(1), game::kCentValid) & 1) || g_slot != 0) on = false; // not with a partner in the game
+    // Never with a partner in the game (once seen, they count for the whole level: far away they are not in the picture the
+    // game sends), and never in a level made for an event, which runs to its own music (it brings vi_emotes_body with it).
+    static bool partner = false;
+    static int lastTime = 0;
+    const int time = At<int>(game::g_ps, 0);
+    if (time < lastTime) partner = false; // another level
+    lastTime = time;
+    if ((At<game::u8>(game::Cent(1), game::kCentValid) & 1) || g_slot != 0 || g_link.partner) partner = true;
+    if (partner || (on && game::FindModel("vi_emotes_body"))) on = false;
     static bool active = false;
     static float before = 1.0f;
     if (on == active || !game::FindDvar || !game::SetDvarFloat) return;
