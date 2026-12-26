@@ -318,11 +318,16 @@ struct Body {
 inline u8* Cent(int i) { return g_cents + static_cast<size_t>(i) * kCentStride; }
 inline bool IsLiveActor(const u8* c) { return (At<u8>(c, kCentValid) & 1) && At<int>(c, kCentType) == kTypeActor; }
 
-// The body to wear: the co-op soldier where its models are loaded (Survival, Spec Ops), otherwise the nearest
-// character's own.
+// The body to wear: the level's own if it brings one for this (a model called vi_emotes_body), the co-op soldier where its
+// models are loaded (Survival, Spec Ops), otherwise the nearest character's own.
 inline std::unique_ptr<Body> MakePlayerBody(V3 near_)
 {
     auto body = std::make_unique<Body>();
+    if (u8* m = FindModel("vi_emotes_body")) {
+        XModels x;
+        x.models.push_back(m); x.parents.push_back(0xFF); x.names.push_back("vi_emotes_body");
+        if (body->Build(x, true)) return body;
+    }
     for (const char* name : { "mp_body_delta_elite_assault_bb", "body_delta_elite_assault_bb", "body_delta_elite_assault_aa", "body_delta_elite_assault_ab", "body_delta_elite_assault_ba" })
         if (u8* m = FindModel(name)) {
             XModels x;
